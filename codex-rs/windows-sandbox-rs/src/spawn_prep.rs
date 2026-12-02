@@ -5,10 +5,12 @@ use crate::acl::ensure_allow_write_aces;
 use crate::allow::AllowDenyPaths;
 use crate::allow::compute_allow_paths_for_permissions;
 use crate::cap::load_or_create_cap_sids;
-use crate::cap::workspace_write_cap_sid_for_root;
+use crate::cap::workspace_write_cap_sids_for_roots;
+use crate::cap::workspace_write_deny_cap_sid_for_cwd;
 use crate::cap::workspace_write_root_contains_path;
 use crate::cap::workspace_write_root_overlaps_path;
 use crate::cap::workspace_write_root_specificity;
+use crate::cap::workspace_write_token_cap_sids;
 use crate::deny_read_state::sync_persistent_deny_read_acls;
 use crate::env::apply_no_network_to_env;
 use crate::env::ensure_non_interactive_pager;
@@ -66,6 +68,19 @@ pub(crate) struct LegacySessionSecurity {
     pub(crate) readonly_sid: Option<LocalSid>,
     pub(crate) readonly_sid_str: Option<String>,
     pub(crate) write_root_sids: Vec<RootCapabilitySid>,
+    pub(crate) write_deny_sid: Option<WriteDenySid>,
+}
+
+/// The cwd's deny-only capability SID (`workspace_write_deny_cap_sid_for_cwd`).
+pub(crate) struct WriteDenySid {
+    pub(crate) sid: LocalSid,
+    pub(crate) sid_str: String,
+}
+
+pub(crate) fn write_deny_sid(codex_home: &Path, cwd: &Path) -> Result<WriteDenySid> {
+    let sid_str = workspace_write_deny_cap_sid_for_cwd(codex_home, cwd)?;
+    let sid = LocalSid::from_string(&sid_str)?;
+    Ok(WriteDenySid { sid, sid_str })
 }
 
 pub(crate) struct RootCapabilitySid {
@@ -78,6 +93,7 @@ pub(crate) struct LegacyAclSids<'a> {
     pub(crate) readonly_sid: Option<&'a LocalSid>,
     pub(crate) readonly_sid_str: Option<&'a str>,
     pub(crate) write_root_sids: &'a [RootCapabilitySid],
+    pub(crate) write_deny_sid: Option<&'a WriteDenySid>,
 }
 
 pub(crate) fn prepare_spawn_context_common(
@@ -151,25 +167,27 @@ pub(crate) fn prepare_legacy_session_security(
     capability_roots: impl IntoIterator<Item = PathBuf>,
 ) -> Result<LegacySessionSecurity> {
     let caps = load_or_create_cap_sids(codex_home)?;
-    let (h_token, readonly_sid, readonly_sid_str, write_root_sids) = unsafe {
+    let (h_token, readonly_sid, readonly_sid_str, write_root_sids, write_deny_sid) = unsafe {
         if uses_write_capabilities {
             let write_root_sids = root_capability_sids(codex_home, cwd, capability_roots)?;
             if write_root_sids.is_empty() {
                 anyhow::bail!("workspace-write sandbox has no writable root capability SIDs");
             }
+            let deny_sid = write_deny_sid(codex_home, cwd)?;
             let base = get_current_token_for_restriction()?;
             let cap_ptrs: Vec<*mut c_void> = write_root_sids
                 .iter()
                 .map(|root| root.sid.as_ptr())
+                .chain(std::iter::once(deny_sid.sid.as_ptr()))
                 .collect();
             let h_token = create_workspace_write_token_with_caps_from(base, cap_ptrs.as_slice());
             CloseHandle(base);
             let h_token = h_token?;
-            (h_token, None, None, write_root_sids)
+            (h_token, None, None, write_root_sids, Some(deny_sid))
         } else {
             let psid = LocalSid::from_string(&caps.readonly)?;
             let (h_token, _psid) = create_readonly_token_with_cap(psid.as_ptr())?;
-            (h_token, Some(psid), Some(caps.readonly), Vec::new())
+            (h_token, Some(psid), Some(caps.readonly), Vec::new(), None)
         }
     };
 
@@ -178,6 +196,7 @@ pub(crate) fn prepare_legacy_session_security(
         readonly_sid,
         readonly_sid_str,
         write_root_sids,
+        write_deny_sid,
     })
 }
 
@@ -213,9 +232,9 @@ pub(crate) fn root_capability_sids(
     roots.sort_by_key(|root| canonicalize_path(root.as_path()));
     roots.dedup_by(|a, b| canonicalize_path(a.as_path()) == canonicalize_path(b.as_path()));
 
+    let sid_strs = workspace_write_cap_sids_for_roots(codex_home, cwd, &roots)?;
     let mut out = Vec::with_capacity(roots.len());
-    for root in roots {
-        let sid_str = workspace_write_cap_sid_for_root(codex_home, cwd, &root)?;
+    for (root, sid_str) in roots.into_iter().zip(sid_strs) {
         let sid = LocalSid::from_string(&sid_str)?;
         out.push(RootCapabilitySid { root, sid, sid_str });
     }
@@ -232,18 +251,28 @@ fn matching_root_capability<'a>(
         .max_by_key(|root_sid| workspace_write_root_specificity(&root_sid.root))
 }
 
-fn deny_root_capabilities_for_path<'a>(
+/// The SIDs a deny-write ACE on `path` names, as (SID, string) pairs: the SIDs of the roots
+/// overlapping `path`, or for a path outside every root the cwd's deny-only SID, which the token
+/// carries beside its root SIDs (so one stable ACE covers them all).
+fn deny_capabilities_for_path<'a>(
     path: &Path,
     root_sids: &'a [RootCapabilitySid],
-) -> Vec<&'a RootCapabilitySid> {
+    write_deny_sid: Option<&'a WriteDenySid>,
+) -> Vec<(&'a LocalSid, &'a str)> {
     let matching_root_sids = root_sids
         .iter()
         .filter(|root_sid| workspace_write_root_overlaps_path(&root_sid.root, path))
+        .map(|root_sid| (&root_sid.sid, root_sid.sid_str.as_str()))
         .collect::<Vec<_>>();
-    if matching_root_sids.is_empty() {
-        root_sids.iter().collect()
-    } else {
-        matching_root_sids
+    if !matching_root_sids.is_empty() {
+        return matching_root_sids;
+    }
+    match write_deny_sid {
+        Some(deny_sid) => vec![(&deny_sid.sid, deny_sid.sid_str.as_str())],
+        None => root_sids
+            .iter()
+            .map(|root_sid| (&root_sid.sid, root_sid.sid_str.as_str()))
+            .collect(),
     }
 }
 
@@ -299,8 +328,10 @@ pub(crate) fn apply_legacy_session_acl_rules(
             }
         }
         for p in &deny {
-            for root_sid in deny_root_capabilities_for_path(p, acl_sids.write_root_sids) {
-                let _ = add_deny_write_ace(p, root_sid.sid.as_ptr());
+            for (sid, _) in
+                deny_capabilities_for_path(p, acl_sids.write_root_sids, acl_sids.write_deny_sid)
+            {
+                let _ = add_deny_write_ace(p, sid.as_ptr());
             }
         }
         if !additional_deny_read_paths.is_empty() {
@@ -418,13 +449,14 @@ pub(crate) fn prepare_elevated_spawn_context_for_permissions(
     )?;
     let caps = load_or_create_cap_sids(codex_home)?;
     let (psid_to_use, cap_sids) = if uses_write_capabilities {
-        let cap_sids = root_capability_sids(codex_home, cwd, effective_write_roots)?
+        let root_sids = root_capability_sids(codex_home, cwd, effective_write_roots)?
             .into_iter()
             .map(|root_sid| root_sid.sid_str)
             .collect::<Vec<_>>();
-        if cap_sids.is_empty() {
+        if root_sids.is_empty() {
             anyhow::bail!("workspace-write sandbox has no writable root capability SIDs");
         }
+        let cap_sids = workspace_write_token_cap_sids(codex_home, cwd, root_sids)?;
         (LocalSid::from_string(&cap_sids[0])?, cap_sids)
     } else {
         (
@@ -448,13 +480,15 @@ pub(crate) fn prepare_elevated_spawn_context_for_permissions(
 #[cfg(test)]
 mod tests {
     use super::SpawnPrepOptions;
-    use super::deny_root_capabilities_for_path;
+    use super::deny_capabilities_for_path;
     use super::legacy_session_capability_roots;
     use super::prepare_legacy_spawn_context;
     use super::prepare_spawn_context_common;
     use super::root_capability_sids;
+    use super::write_deny_sid;
     use crate::cap::load_or_create_cap_sids;
     use crate::cap::workspace_write_cap_sid_for_root;
+    use crate::cap::workspace_write_root_contains_path;
     use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
     use codex_protocol::models::PermissionProfile;
     use codex_protocol::permissions::NetworkSandboxPolicy;
@@ -668,9 +702,10 @@ mod tests {
         )
         .expect("root capabilities");
 
-        let deny_sid_strs = deny_root_capabilities_for_path(&protected_dir, &root_sids)
+        let deny_sid = write_deny_sid(&codex_home, &workspace).expect("deny sid");
+        let deny_sid_strs = deny_capabilities_for_path(&protected_dir, &root_sids, Some(&deny_sid))
             .into_iter()
-            .map(|root_sid| root_sid.sid_str.clone())
+            .map(|(_, sid_str)| sid_str.to_string())
             .collect::<Vec<_>>();
 
         assert_eq!(deny_sid_strs, vec![workspace_sid, nested_sid]);
@@ -715,5 +750,60 @@ mod tests {
         assert!(roots.contains(&dunce::canonicalize(&active_root).expect("active root")));
         assert!(!roots.contains(&dunce::canonicalize(&codex_home).expect("codex home")));
         assert!(!roots.contains(&dunce::canonicalize(&sandbox_root).expect("sandbox root")));
+    }
+
+    fn token_sids(codex_home: &Path, cwd: &Path, roots: Vec<std::path::PathBuf>) -> Vec<String> {
+        root_capability_sids(codex_home, cwd, roots)
+            .expect("root capabilities")
+            .into_iter()
+            .map(|root_sid| root_sid.sid_str)
+            .collect()
+    }
+
+    /// Setup writes an allow ACE for each root's SID and never removes it; a later sandbox can
+    /// write wherever its token carries one of those SIDs. Narrowing the policy between runs
+    /// under the same cwd must therefore give the later token none of the earlier root's SIDs.
+    #[test]
+    fn narrowing_cwd_children_between_runs_drops_sibling_write_access() {
+        let temp = TempDir::new().expect("tempdir");
+        let codex_home = temp.path().join("codex-home");
+        let cwd = temp.path().join("profile");
+        let child_a = cwd.join("A");
+        let child_b = cwd.join("B");
+        let child_c = cwd.join("C");
+        for dir in [&codex_home, &child_a, &child_b, &child_c] {
+            std::fs::create_dir_all(dir).expect("create dir");
+        }
+
+        // Run 1 may write only cwd\A; setup grants these SIDs on A.
+        let granted_on_a = token_sids(&codex_home, &cwd, vec![child_a.clone()]);
+        // Run 2 may write only cwd\B.
+        let run_two = token_sids(&codex_home, &cwd, vec![child_b.clone()]);
+        assert!(
+            run_two.iter().all(|sid| !granted_on_a.contains(sid)),
+            "a sandbox allowed only {} keeps write access to {}",
+            child_b.display(),
+            child_a.display()
+        );
+
+        // Run 3 may write cwd\A and cwd\B; run 4 narrows that to cwd\B and cwd\C. Setup granted
+        // run 3's SID for A on A; run 4 must carry none of it (B keeps its own SID, still allowed).
+        let run_three =
+            root_capability_sids(&codex_home, &cwd, vec![child_a.clone(), child_b.clone()])
+                .expect("run three capabilities");
+        let granted_on_a_in_run_three: Vec<String> = run_three
+            .iter()
+            .filter(|root_sid| workspace_write_root_contains_path(&root_sid.root, &child_a))
+            .map(|root_sid| root_sid.sid_str.clone())
+            .collect();
+        assert_eq!(granted_on_a_in_run_three.len(), 1);
+        let run_four = token_sids(&codex_home, &cwd, vec![child_b, child_c]);
+        assert!(
+            run_four
+                .iter()
+                .all(|sid| !granted_on_a_in_run_three.contains(sid)),
+            "a sandbox narrowed to B and C keeps write access to {}",
+            child_a.display()
+        );
     }
 }

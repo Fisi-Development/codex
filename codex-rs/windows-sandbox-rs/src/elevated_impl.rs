@@ -26,7 +26,8 @@ mod windows_impl {
     use super::ElevatedSandboxProfileCaptureRequest;
     use crate::acl::allow_null_device;
     use crate::cap::load_or_create_cap_sids;
-    use crate::cap::workspace_write_cap_sid_for_root;
+    use crate::cap::workspace_write_cap_sids_for_roots;
+    use crate::cap::workspace_write_token_cap_sids;
     use crate::env::ensure_non_interactive_pager;
     use crate::env::inherit_path_env;
     use crate::env::normalize_null_device_env;
@@ -164,10 +165,11 @@ mod windows_impl {
                 codex_home,
                 write_roots_override,
             );
-            let cap_sids = write_roots
-                .iter()
-                .map(|root| workspace_write_cap_sid_for_root(codex_home, cwd, root))
-                .collect::<Result<Vec<_>>>()?;
+            let root_sids = workspace_write_cap_sids_for_roots(codex_home, cwd, &write_roots)?;
+            if root_sids.is_empty() {
+                anyhow::bail!("workspace-write sandbox has no writable root capability SIDs");
+            }
+            let cap_sids = workspace_write_token_cap_sids(codex_home, cwd, root_sids)?;
             if cap_sids.is_empty() {
                 anyhow::bail!("workspace-write sandbox has no writable root capability SIDs");
             }
