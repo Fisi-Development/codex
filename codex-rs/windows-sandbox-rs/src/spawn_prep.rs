@@ -716,4 +716,44 @@ mod tests {
         assert!(!roots.contains(&dunce::canonicalize(&codex_home).expect("codex home")));
         assert!(!roots.contains(&dunce::canonicalize(&sandbox_root).expect("sandbox root")));
     }
+
+    fn token_sids(codex_home: &Path, cwd: &Path, roots: Vec<std::path::PathBuf>) -> Vec<String> {
+        root_capability_sids(codex_home, cwd, roots)
+            .expect("root capabilities")
+            .into_iter()
+            .map(|root_sid| root_sid.sid_str)
+            .collect()
+    }
+
+    /// Setup writes an allow ACE for each root's SID and never removes it; a later sandbox can
+    /// write wherever its token carries one of those SIDs. Narrowing the policy between runs
+    /// under the same cwd must therefore give the later token none of the earlier root's SIDs.
+    #[test]
+    fn narrowing_cwd_children_between_runs_drops_sibling_write_access() {
+        let temp = TempDir::new().expect("tempdir");
+        let codex_home = temp.path().join("codex-home");
+        let cwd = temp.path().join("profile");
+        let child_a = cwd.join("A");
+        let child_b = cwd.join("B");
+        let child_c = cwd.join("C");
+        for dir in [&codex_home, &child_a, &child_b, &child_c] {
+            std::fs::create_dir_all(dir).expect("create dir");
+        }
+
+        // Run 1 may write only cwd\A; setup grants these SIDs on A.
+        let granted_on_a = token_sids(&codex_home, &cwd, vec![child_a.clone()]);
+        // Run 2 may write only cwd\B.
+        let run_two = token_sids(&codex_home, &cwd, vec![child_b.clone()]);
+        assert!(
+            run_two.iter().all(|sid| !granted_on_a.contains(sid)),
+            "a sandbox allowed only {} keeps write access to {}",
+            child_b.display(),
+            child_a.display()
+        );
+
+        // Run 3 may write cwd\A and cwd\B; run 4 narrows that to cwd\B and cwd\C.
+        let granted_on_a_and_b = token_sids(&codex_home, &cwd, vec![child_a, child_b.clone()]);
+        let run_four = token_sids(&codex_home, &cwd, vec![child_b, child_c]);
+        assert!(run_four.iter().all(|sid| !granted_on_a_and_b.contains(sid)));
+    }
 }
