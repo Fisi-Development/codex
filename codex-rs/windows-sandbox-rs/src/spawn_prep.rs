@@ -488,6 +488,7 @@ mod tests {
     use super::write_deny_sid;
     use crate::cap::load_or_create_cap_sids;
     use crate::cap::workspace_write_cap_sid_for_root;
+    use crate::cap::workspace_write_root_contains_path;
     use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
     use codex_protocol::models::PermissionProfile;
     use codex_protocol::permissions::NetworkSandboxPolicy;
@@ -785,9 +786,24 @@ mod tests {
             child_a.display()
         );
 
-        // Run 3 may write cwd\A and cwd\B; run 4 narrows that to cwd\B and cwd\C.
-        let granted_on_a_and_b = token_sids(&codex_home, &cwd, vec![child_a, child_b.clone()]);
+        // Run 3 may write cwd\A and cwd\B; run 4 narrows that to cwd\B and cwd\C. Setup granted
+        // run 3's SID for A on A; run 4 must carry none of it (B keeps its own SID, still allowed).
+        let run_three =
+            root_capability_sids(&codex_home, &cwd, vec![child_a.clone(), child_b.clone()])
+                .expect("run three capabilities");
+        let granted_on_a_in_run_three: Vec<String> = run_three
+            .iter()
+            .filter(|root_sid| workspace_write_root_contains_path(&root_sid.root, &child_a))
+            .map(|root_sid| root_sid.sid_str.clone())
+            .collect();
+        assert_eq!(granted_on_a_in_run_three.len(), 1);
         let run_four = token_sids(&codex_home, &cwd, vec![child_b, child_c]);
-        assert!(run_four.iter().all(|sid| !granted_on_a_and_b.contains(sid)));
+        assert!(
+            run_four
+                .iter()
+                .all(|sid| !granted_on_a_in_run_three.contains(sid)),
+            "a sandbox narrowed to B and C keeps write access to {}",
+            child_a.display()
+        );
     }
 }
