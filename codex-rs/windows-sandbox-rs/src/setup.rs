@@ -2281,7 +2281,7 @@ mod tests {
         // A write root on the twin must stay the twin, not become the real profile's children.
         assert_eq!(
             super::expand_user_profile_root_for(vec![twin.clone()], &profile),
-            vec![twin.clone()]
+            vec![twin]
         );
         // Two authorized twins are two roots, not one deduplicated root.
         let upper = users.join("Foo");
@@ -2289,7 +2289,7 @@ mod tests {
         fs::create_dir_all(&upper).expect("create Foo");
         fs::create_dir_all(&lower).expect("create foo");
         assert_eq!(
-            super::expand_user_profile_root_for(vec![upper.clone(), lower.clone()], &profile).len(),
+            super::expand_user_profile_root_for(vec![upper, lower], &profile).len(),
             2,
             "case twins Foo and foo were deduplicated into one root"
         );
