@@ -30,11 +30,12 @@ pub struct CapSids {
     /// later workspace sandboxes.
     #[serde(default)]
     pub writable_root_by_path: HashMap<String, String>,
-    /// Capability SIDs shared by a set of write roots that are all direct children of the CWD
-    /// (a split user-profile CWD), keyed by the CWD and that exact set. See
-    /// `workspace_write_cap_sids_for_roots`.
+    /// Deny-only capability SIDs keyed by canonicalized CWD string. No allow ACE ever names one;
+    /// every workspace-write token for the CWD carries it, so one deny ACE for it protects a path
+    /// outside every write root whatever the run's roots are. See
+    /// `workspace_write_deny_cap_sid_for_cwd`.
     #[serde(default)]
-    pub cwd_children_by_set: HashMap<String, String>,
+    pub write_deny_by_cwd: HashMap<String, String>,
 }
 
 pub fn cap_sid_file(codex_home: &Path) -> PathBuf {
@@ -75,7 +76,7 @@ pub fn load_or_create_cap_sids(codex_home: &Path) -> Result<CapSids> {
                 readonly: make_random_cap_sid_string(),
                 workspace_by_cwd: HashMap::new(),
                 writable_root_by_path: HashMap::new(),
-                cwd_children_by_set: HashMap::new(),
+                write_deny_by_cwd: HashMap::new(),
             };
             persist_caps(&path, &caps)?;
             return Ok(caps);
@@ -86,7 +87,7 @@ pub fn load_or_create_cap_sids(codex_home: &Path) -> Result<CapSids> {
         readonly: make_random_cap_sid_string(),
         workspace_by_cwd: HashMap::new(),
         writable_root_by_path: HashMap::new(),
-        cwd_children_by_set: HashMap::new(),
+        write_deny_by_cwd: HashMap::new(),
     };
     persist_caps(&path, &caps)?;
     Ok(caps)
@@ -130,98 +131,71 @@ pub fn workspace_write_cap_sid_for_root(
     Ok(sids.remove(0))
 }
 
-/// Returns one capability SID per entry of `write_roots`, in order: every write root of one
-/// sandbox. Setup (for its ACEs) and token creation must pass the same roots.
+/// Returns one capability SID per entry of `write_roots`, in order: the cwd's workspace SID for
+/// the cwd itself, and a path-scoped SID for every other root, so a root keeps its SID whatever
+/// other roots a sandbox has. Setup (for its ACEs) and token creation must pass the same roots.
 ///
-/// A user-profile cwd is split into one write root per profile child. Giving each child its own
-/// SID means a deny carveout outside those roots (such as `~/.codex`) collects one inheritable
-/// deny ACE per child, and every new child forces another ACL walk of that whole tree. So when
-/// two or more write roots are direct children of the cwd, they share one SID.
-///
-/// That SID is keyed on the whole set of those children, never on the cwd alone: setup leaves
-/// its allow ACEs in place, so a SID shared by every child of the cwd would let a later sandbox
-/// allowed only `cwd\B` keep writing `cwd\A`, granted to an earlier sandbox. A sandbox whose
-/// children differ gets a different SID, and a lone child keeps its own path-scoped SID.
-///
-/// A root is a child of the cwd by its canonical path, so a profile entry that is a junction to
-/// somewhere else is not one, however the caller spelled it. Each root is canonicalized once.
+/// No SID is shared between independently authorized roots: setup leaves its allow ACEs in place,
+/// so a shared SID would let a later sandbox allowed only `cwd\B` keep writing `cwd\A`, granted
+/// to an earlier one. A deny outside every root uses `workspace_write_deny_cap_sid_for_cwd`
+/// instead of one ACE per root SID. Each root is canonicalized once.
 pub fn workspace_write_cap_sids_for_roots<P: AsRef<Path>>(
     codex_home: &Path,
     cwd: &Path,
     write_roots: &[P],
 ) -> Result<Vec<String>> {
     let cwd_key = canonical_path_key(cwd);
-    let keys: Vec<String> = write_roots
-        .iter()
-        .map(|root| canonical_path_key(root.as_ref()))
-        .collect();
-    let is_child: Vec<bool> = keys
-        .iter()
-        .map(|key| is_direct_child_key(key, &cwd_key))
-        .collect();
-    let mut children: Vec<&str> = keys
-        .iter()
-        .zip(&is_child)
-        .filter(|(_, child)| **child)
-        .map(|(key, _)| key.as_str())
-        .collect();
-    children.sort_unstable();
-    children.dedup();
-    let children_sid = if children.len() > 1 {
-        Some(cwd_children_cap_sid(codex_home, &cwd_key, &children)?)
-    } else {
-        None
-    };
-
     let mut sids = Vec::with_capacity(write_roots.len());
-    for ((root, key), child) in write_roots.iter().zip(&keys).zip(&is_child) {
-        let sid = match &children_sid {
-            _ if *key == cwd_key => workspace_cap_sid_for_cwd(codex_home, cwd)?,
-            Some(shared) if *child => shared.clone(),
-            _ => writable_root_cap_sid_for_path(codex_home, root.as_ref())?,
+    for root in write_roots {
+        let root = root.as_ref();
+        let sid = if canonical_path_key(root) == cwd_key {
+            workspace_cap_sid_for_cwd(codex_home, cwd)?
+        } else {
+            writable_root_cap_sid_for_path(codex_home, root)?
         };
         sids.push(sid);
     }
     Ok(sids)
 }
 
-/// Whether canonical key `key` names a direct child of canonical key `cwd_key`.
-fn is_direct_child_key(key: &str, cwd_key: &str) -> bool {
-    key.rsplit_once('/')
-        .is_some_and(|(parent, name)| !name.is_empty() && parent == cwd_key.trim_end_matches('/'))
-}
-
-/// Returns the SID shared by exactly this set of cwd children, creating and persisting it if
-/// missing. The map key holds the cwd and a digest of the children, not the children themselves,
-/// so a profile with hundreds of top-level entries does not grow the cap SID file by kilobytes
-/// for each set it has seen.
-fn cwd_children_cap_sid(codex_home: &Path, cwd_key: &str, children: &[&str]) -> Result<String> {
-    let key = format!("{cwd_key}|{}|{}", children.len(), children_digest(children));
+/// Returns the cwd's deny-only capability SID, creating and persisting it if missing.
+///
+/// A user-profile cwd is split into one write root per profile child, each with its own SID. A
+/// deny carveout outside every root (such as `~/.codex`, ~980k files) would otherwise collect one
+/// inheritable deny ACE per child SID, and each new SID forces another walk of that whole tree
+/// (the 242-child setup hang). Every workspace-write token for the cwd carries this SID instead
+/// (`workspace_write_token_cap_sids`), and tokens are write-restricted, so one deny ACE naming it
+/// denies writes for any of the run's roots. No allow ACE names it, so carrying it grants nothing.
+pub fn workspace_write_deny_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String> {
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
-    if let Some(sid) = caps.cwd_children_by_set.get(&key) {
+    let key = canonical_path_key(cwd);
+    if let Some(sid) = caps.write_deny_by_cwd.get(&key) {
         return Ok(sid.clone());
     }
     let sid = make_random_cap_sid_string();
-    caps.cwd_children_by_set.insert(key, sid.clone());
+    caps.write_deny_by_cwd.insert(key, sid.clone());
     persist_caps(&path, &caps)?;
     Ok(sid)
 }
 
-/// 128-bit FNV-1a over the sorted children, each terminated by a NUL (which no path contains).
-/// It only needs to be stable across builds, which std's `DefaultHasher` does not promise.
-fn children_digest(children: &[&str]) -> String {
-    const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
-    const PRIME: u128 = 0x0000000001000000000000000000013b;
-    let mut hash = OFFSET;
-    for byte in children
-        .iter()
-        .flat_map(|child| child.as_bytes().iter().copied().chain(std::iter::once(0)))
-    {
-        hash ^= u128::from(byte);
-        hash = hash.wrapping_mul(PRIME);
+/// Returns the capability SIDs a workspace-write token for `cwd` carries: `root_sids` without
+/// repeats, in order, then the cwd's deny-only SID.
+pub fn workspace_write_token_cap_sids(
+    codex_home: &Path,
+    cwd: &Path,
+    root_sids: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut sids: Vec<String> = root_sids
+        .into_iter()
+        .filter(|sid| seen.insert(sid.clone()))
+        .collect();
+    let deny_sid = workspace_write_deny_cap_sid_for_cwd(codex_home, cwd)?;
+    if seen.insert(deny_sid.clone()) {
+        sids.push(deny_sid);
     }
-    format!("{hash:032x}")
+    Ok(sids)
 }
 
 pub fn workspace_write_root_contains_path(root: &Path, path: &Path) -> bool {
@@ -242,6 +216,8 @@ mod tests {
     use super::workspace_cap_sid_for_cwd;
     use super::workspace_write_cap_sid_for_root;
     use super::workspace_write_cap_sids_for_roots;
+    use super::workspace_write_deny_cap_sid_for_cwd;
+    use super::workspace_write_token_cap_sids;
     use super::writable_root_cap_sid_for_path;
     use pretty_assertions::assert_eq;
     use std::path::PathBuf;
@@ -302,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn cwd_children_share_a_sid_scoped_to_their_set() {
+    fn cwd_children_keep_their_own_sid_whatever_the_other_roots() {
         let temp = tempfile::tempdir().expect("tempdir");
         let codex_home = temp.path().join("codex-home");
         std::fs::create_dir_all(&codex_home).expect("create codex home");
@@ -311,106 +287,71 @@ mod tests {
         let child_dir = profile.join("Documents");
         let child_file = profile.join("notes.txt");
         let other_dir = profile.join("git");
-        let grandchild = child_dir.join("repo");
-        std::fs::create_dir_all(&grandchild).expect("create profile tree");
+        std::fs::create_dir_all(&child_dir).expect("create child dir");
         std::fs::create_dir_all(&other_dir).expect("create other child");
         std::fs::write(&child_file, "x").expect("create child file");
 
-        let split = vec![child_dir.clone(), child_file.clone(), grandchild.clone()];
-        let split_sids =
-            workspace_write_cap_sids_for_roots(&codex_home, &profile, &split).expect("split sids");
-        let (dir_sid, file_sid, grandchild_sid) = (
-            split_sids[0].clone(),
-            split_sids[1].clone(),
-            split_sids[2].clone(),
-        );
         let workspace_sid =
             workspace_write_cap_sid_for_root(&codex_home, &profile, &profile).expect("cwd sid");
+        let split = vec![child_dir.clone(), child_file.clone()];
+        let split_sids =
+            workspace_write_cap_sids_for_roots(&codex_home, &profile, &split).expect("split sids");
+        // A new top-level entry in the profile must not change the retained children's SIDs:
+        // a fresh SID means a fresh grant walk of every child.
+        let wider = vec![child_file.clone(), other_dir.clone(), child_dir.clone()];
+        let wider_sids =
+            workspace_write_cap_sids_for_roots(&codex_home, &profile, &wider).expect("wider sids");
 
-        // One SID for the children, so a deny outside them needs one ACE; the same set, in any
-        // order, gets it back.
-        assert_eq!(dir_sid, file_sid);
-        assert_ne!(dir_sid, workspace_sid);
-        assert_ne!(grandchild_sid, dir_sid);
-        let reordered = vec![grandchild.clone(), child_file.clone(), child_dir.clone()];
+        assert_ne!(split_sids[0], split_sids[1]);
+        assert!(!split_sids.contains(&workspace_sid));
+        assert_eq!(wider_sids[0], split_sids[1]);
+        assert_eq!(wider_sids[2], split_sids[0]);
+        assert!(!split_sids.contains(&wider_sids[1]));
         assert_eq!(
-            workspace_write_cap_sids_for_roots(&codex_home, &profile, &reordered)
-                .expect("reordered sids"),
-            vec![grandchild_sid, file_sid, dir_sid.clone()]
-        );
-
-        // A different set of children, or a lone child, gets a SID of its own.
-        let wider = vec![child_dir.clone(), child_file.clone(), other_dir];
-        let wider_sid = workspace_write_cap_sids_for_roots(&codex_home, &profile, &wider)
-            .expect("wider sids")
-            .remove(0);
-        assert_ne!(wider_sid, dir_sid);
-        let lone_sid =
-            workspace_write_cap_sid_for_root(&codex_home, &profile, &child_dir).expect("lone sid");
-        assert_ne!(lone_sid, dir_sid);
-        assert_ne!(lone_sid, wider_sid);
-        assert_eq!(
-            lone_sid,
+            split_sids[0],
             writable_root_cap_sid_for_path(&codex_home, &child_dir).expect("path sid")
         );
-
-        let caps = load_or_create_cap_sids(&codex_home).expect("load caps");
-        assert_eq!(caps.cwd_children_by_set.len(), 2);
     }
 
-    /// Setup canonicalizes the roots it is given; token creation may hold them as profile
-    /// expansion spelled them. A profile entry that is a junction to somewhere else must not
-    /// count as a child of the cwd in one list and not the other, or the token's shared SID is
-    /// one setup never granted.
     #[test]
-    fn junction_profile_entry_is_not_a_cwd_child() {
+    fn token_sids_end_with_one_deny_sid_per_cwd() {
         let temp = tempfile::tempdir().expect("tempdir");
         let codex_home = temp.path().join("codex-home");
         let profile = temp.path().join("profile");
+        let other_cwd = temp.path().join("other");
         let child_a = profile.join("A");
         let child_b = profile.join("B");
-        let target = temp.path().join("elsewhere");
-        let junction = profile.join("J");
-        for dir in [&codex_home, &child_a, &child_b, &target] {
+        for dir in [&codex_home, &child_a, &child_b, &other_cwd] {
             std::fs::create_dir_all(dir).expect("create dir");
         }
-        let status = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(&junction)
-            .arg(&target)
-            .stdout(std::process::Stdio::null())
-            .status()
-            .expect("run mklink");
-        assert!(status.success(), "mklink /J failed");
-        // Under Windows redirection trust (error 448, "untrusted mount point") this process
-        // cannot traverse a link it just made, so canonicalization falls back to the spelling on
-        // both sides and there is nothing to compare. DESKTOP-O91444G is such a host.
-        if let Err(err) = dunce::canonicalize(&junction) {
-            eprintln!("skipping: cannot resolve the test junction here: {err}");
-            return;
-        }
 
-        let as_spelled = workspace_write_cap_sids_for_roots(
+        let roots_a =
+            workspace_write_cap_sids_for_roots(&codex_home, &profile, &[&child_a]).expect("a sids");
+        let roots_ab =
+            workspace_write_cap_sids_for_roots(&codex_home, &profile, &[&child_a, &child_b])
+                .expect("ab sids");
+        let token_a = workspace_write_token_cap_sids(&codex_home, &profile, roots_a.clone())
+            .expect("token a");
+        let token_ab = workspace_write_token_cap_sids(
             &codex_home,
             &profile,
-            &[child_a.clone(), child_b.clone(), junction],
+            roots_ab.iter().cloned().chain(roots_ab.iter().cloned()),
         )
-        .expect("spelled sids");
-        let canonical = workspace_write_cap_sids_for_roots(
-            &codex_home,
-            &profile,
-            &[
-                child_a,
-                child_b,
-                dunce::canonicalize(&target).expect("canonical target"),
-            ],
-        )
-        .expect("canonical sids");
+        .expect("token ab");
+        let deny_sid =
+            workspace_write_deny_cap_sid_for_cwd(&codex_home, &profile).expect("deny sid");
 
-        assert_eq!(as_spelled, canonical);
-        assert_eq!(as_spelled[0], as_spelled[1]);
-        assert_ne!(as_spelled[2], as_spelled[0]);
+        assert_eq!(token_a, vec![roots_a[0].clone(), deny_sid.clone()]);
+        assert_eq!(
+            token_ab,
+            vec![roots_ab[0].clone(), roots_ab[1].clone(), deny_sid.clone()]
+        );
+        assert!(!roots_ab.contains(&deny_sid));
+        assert_ne!(
+            workspace_write_deny_cap_sid_for_cwd(&codex_home, &other_cwd).expect("other deny"),
+            deny_sid
+        );
+        let caps = load_or_create_cap_sids(&codex_home).expect("load caps");
+        assert_eq!(caps.write_deny_by_cwd.len(), 2);
     }
 }

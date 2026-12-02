@@ -41,6 +41,7 @@ use crate::sync_persistent_deny_read_acls;
 use crate::to_wide;
 use crate::workspace_write_cap_sid_for_root;
 use crate::workspace_write_cap_sids_for_roots;
+use crate::workspace_write_deny_cap_sid_for_cwd;
 use crate::workspace_write_root_overlaps_path;
 use crate::write_file_atomically;
 use crate::write_setup_error_report;
@@ -195,9 +196,13 @@ fn workspace_write_cap_sids_for_path(
         .map(|(_, sid)| sid.clone())
         .collect();
     if sid_strs.is_empty() {
-        sid_strs = root_sids;
+        // Outside every root: every workspace-write token for the cwd carries its deny-only SID,
+        // so one stable ACE covers all of the run's roots, however many and whichever they are.
+        sid_strs = vec![workspace_write_deny_cap_sid_for_cwd(
+            codex_home,
+            command_cwd,
+        )?];
     }
-    // Roots that share a SID (children of a profile cwd) would otherwise repeat it once per root.
     let mut seen = HashSet::new();
     sid_strs.retain(|sid| seen.insert(sid.clone()));
     Ok(sid_strs)
@@ -1247,6 +1252,7 @@ mod tests {
     use crate::path_write_aces_need_refresh;
     use crate::workspace_write_cap_sid_for_root;
     use crate::workspace_write_cap_sids_for_roots;
+    use crate::workspace_write_deny_cap_sid_for_cwd;
     use codex_otel::StatsigMetricsSettings;
     use pretty_assertions::assert_eq;
     use serde_json::json;
@@ -1468,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn deny_path_outside_active_roots_falls_back_to_all_active_root_sids() {
+    fn deny_path_outside_active_roots_uses_the_cwd_deny_sid() {
         let temp = tempfile::tempdir().expect("tempdir");
         let codex_home = temp.path().join("codex-home");
         let workspace = temp.path().join("workspace");
@@ -1497,9 +1503,12 @@ mod tests {
         )
         .expect("deny sids");
 
-        assert_eq!(deny_sids.len(), 2);
-        assert!(deny_sids.contains(&workspace_sid));
-        assert!(deny_sids.contains(&active_sid));
+        // Every token for the cwd carries its deny-only SID, so one ACE covers both active roots.
+        let deny_sid =
+            workspace_write_deny_cap_sid_for_cwd(&codex_home, &workspace).expect("deny sid");
+        assert_eq!(deny_sids, vec![deny_sid]);
+        assert!(!deny_sids.contains(&workspace_sid));
+        assert!(!deny_sids.contains(&active_sid));
         assert!(!deny_sids.contains(&stale_sid));
         assert!(!deny_sids.contains(&caps.workspace));
     }
@@ -1532,7 +1541,7 @@ mod tests {
     }
 
     #[test]
-    fn deny_path_outside_profile_children_uses_one_shared_sid() {
+    fn deny_path_outside_profile_children_uses_one_stable_sid() {
         let temp = tempfile::tempdir().expect("tempdir");
         let codex_home = temp.path().join("codex-home");
         let profile = temp.path().join("profile");
@@ -1547,17 +1556,24 @@ mod tests {
         fs::create_dir_all(&children[1]).expect("create git");
         fs::write(&children[2], "x").expect("create notes");
 
-        let workspace_sid = workspace_write_cap_sid_for_root(&codex_home, &profile, &profile)
-            .expect("workspace sid");
-        let children_sid = workspace_write_cap_sids_for_roots(&codex_home, &profile, &children)
-            .expect("children sids")
-            .remove(0);
+        let children_sids = workspace_write_cap_sids_for_roots(&codex_home, &profile, &children)
+            .expect("children sids");
 
         let deny_sids =
             workspace_write_cap_sids_for_path(&codex_home, &profile, &children, &protected_dir)
                 .expect("deny sids");
+        // A new top-level profile entry must not change the deny: a new SID would mean another
+        // inheritable ACE and another walk of the whole protected tree.
+        let wider_deny_sids = workspace_write_cap_sids_for_path(
+            &codex_home,
+            &profile,
+            &children[..2],
+            &protected_dir,
+        )
+        .expect("narrower deny sids");
 
-        assert_eq!(deny_sids, vec![children_sid.clone()]);
-        assert_ne!(children_sid, workspace_sid);
+        assert_eq!(deny_sids.len(), 1);
+        assert_eq!(wider_deny_sids, deny_sids);
+        assert!(children_sids.iter().all(|sid| !deny_sids.contains(sid)));
     }
 }

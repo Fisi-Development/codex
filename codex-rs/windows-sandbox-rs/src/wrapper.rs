@@ -10,6 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::cap::load_or_create_cap_sids;
+use crate::cap::workspace_write_token_cap_sids;
 use crate::desktop::DesktopPolicy;
 use crate::desktop::LaunchDesktop;
 use crate::desktop::shared_private_desktop_for_user;
@@ -125,7 +126,7 @@ pub fn create_windows_sandbox_command_args_for_permission_profile(
             let (sandbox_creds, _) = require_sandbox_account(&request, proxy_settings_mode)?;
             let caps = load_or_create_cap_sids(codex_home)?;
             let cap_sids = if common.uses_write_capabilities {
-                root_capability_sids(
+                let root_sids = root_capability_sids(
                     codex_home,
                     command_cwd.as_path(),
                     effective_write_roots_for_permissions(
@@ -138,7 +139,11 @@ pub fn create_windows_sandbox_command_args_for_permission_profile(
                 )?
                 .into_iter()
                 .map(|root| root.sid_str)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+                if root_sids.is_empty() {
+                    bail!("workspace-write sandbox has no writable root capability SIDs");
+                }
+                workspace_write_token_cap_sids(codex_home, command_cwd.as_path(), root_sids)?
             } else {
                 vec![caps.readonly]
             };

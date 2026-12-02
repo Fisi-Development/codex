@@ -256,9 +256,13 @@ pub use cap::workspace_write_cap_sid_for_root;
 #[cfg(target_os = "windows")]
 pub use cap::workspace_write_cap_sids_for_roots;
 #[cfg(target_os = "windows")]
+pub use cap::workspace_write_deny_cap_sid_for_cwd;
+#[cfg(target_os = "windows")]
 pub use cap::workspace_write_root_contains_path;
 #[cfg(target_os = "windows")]
 pub use cap::workspace_write_root_overlaps_path;
+#[cfg(target_os = "windows")]
+pub use cap::workspace_write_token_cap_sids;
 #[cfg(target_os = "windows")]
 pub use conpty::ConptyInstance;
 #[cfg(target_os = "windows")]
@@ -568,6 +572,7 @@ mod windows_impl {
     use super::spawn_prep::prepare_legacy_session_security;
     use super::spawn_prep::prepare_legacy_spawn_context;
     use super::spawn_prep::root_capability_sids;
+    use super::spawn_prep::write_deny_sid;
     use anyhow::Result;
     use codex_protocol::models::PermissionProfile;
     use codex_utils_absolute_path::AbsolutePathBuf;
@@ -773,6 +778,7 @@ mod windows_impl {
                 readonly_sid: security.readonly_sid.as_ref(),
                 readonly_sid_str: security.readonly_sid_str.as_deref(),
                 write_root_sids: &security.write_root_sids,
+                write_deny_sid: security.write_deny_sid.as_ref(),
             },
         )?;
         let (stdin_pair, stdout_pair, stderr_pair) = unsafe { setup_stdio_pipes()? };
@@ -960,6 +966,7 @@ mod windows_impl {
         let capability_roots =
             legacy_session_capability_roots(&permissions, &current_dir, env_map, codex_home);
         let write_root_sids = root_capability_sids(codex_home, cwd, capability_roots)?;
+        let write_deny_sid = write_deny_sid(codex_home, cwd)?;
         apply_legacy_session_acl_rules(
             &permissions,
             codex_home,
@@ -971,6 +978,7 @@ mod windows_impl {
                 readonly_sid: None,
                 readonly_sid_str: None,
                 write_root_sids: &write_root_sids,
+                write_deny_sid: Some(&write_deny_sid),
             },
         )?;
 

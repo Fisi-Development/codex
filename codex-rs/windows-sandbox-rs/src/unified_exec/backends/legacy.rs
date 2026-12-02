@@ -392,6 +392,7 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
             readonly_sid: security.readonly_sid.as_ref(),
             readonly_sid_str: security.readonly_sid_str.as_deref(),
             write_root_sids: &security.write_root_sids,
+            write_deny_sid: security.write_deny_sid.as_ref(),
         },
     )?;
 
