@@ -250,6 +250,63 @@ mod tests {
         assert_eq!(caps.workspace_by_cwd.len(), 1);
     }
 
+    /// Makes `dir` case-sensitive with fsutil; `None` when this host refuses (no NTFS, or the
+    /// per-directory case-sensitivity flag is unavailable), so the caller skips.
+    fn make_case_sensitive_dir(dir: &std::path::Path) -> Option<()> {
+        std::fs::create_dir_all(dir).expect("create case-sensitive dir");
+        let status = std::process::Command::new("fsutil.exe")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(dir)
+            .arg("enable")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        status.success().then_some(())
+    }
+
+    #[test]
+    fn names_differing_only_in_case_in_a_case_sensitive_dir_get_distinct_sids() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let codex_home = temp.path().join("codex-home");
+        std::fs::create_dir_all(&codex_home).expect("create codex home");
+        let parent = temp.path().join("cs");
+        if make_case_sensitive_dir(&parent).is_none() {
+            eprintln!("skipping: fsutil could not make {} case-sensitive", parent.display());
+            return;
+        }
+        let upper = parent.join("Foo");
+        let lower = parent.join("foo");
+        std::fs::create_dir(&upper).expect("create Foo");
+        std::fs::create_dir(&lower).expect("create foo");
+        assert_ne!(
+            dunce::canonicalize(&upper).expect("canonical Foo"),
+            dunce::canonicalize(&lower).expect("canonical foo"),
+            "the directory did not become case-sensitive"
+        );
+
+        // A run allowed only `cwd\Foo`, then a run allowed only `cwd\foo`: setup leaves the first
+        // run's allow ACE on Foo, so a shared SID would keep Foo writable in the second run.
+        let upper_root = writable_root_cap_sid_for_path(&codex_home, &upper).expect("Foo sid");
+        let lower_root = writable_root_cap_sid_for_path(&codex_home, &lower).expect("foo sid");
+        assert_ne!(upper_root, lower_root, "Foo and foo share a write-root SID");
+
+        let upper_cwd = workspace_cap_sid_for_cwd(&codex_home, &upper).expect("Foo cwd sid");
+        let lower_cwd = workspace_cap_sid_for_cwd(&codex_home, &lower).expect("foo cwd sid");
+        assert_ne!(upper_cwd, lower_cwd, "cwd Foo and cwd foo share a workspace SID");
+
+        let upper_deny =
+            workspace_write_deny_cap_sid_for_cwd(&codex_home, &upper).expect("Foo deny sid");
+        let lower_deny =
+            workspace_write_deny_cap_sid_for_cwd(&codex_home, &lower).expect("foo deny sid");
+        assert_ne!(upper_deny, lower_deny, "cwd Foo and cwd foo share a deny SID");
+
+        // With cwd foo, the root Foo is another directory, not the cwd.
+        let sids = workspace_write_cap_sids_for_roots(&codex_home, &lower, &[&upper, &lower])
+            .expect("roots sids");
+        assert_eq!(sids, vec![upper_root, lower_cwd]);
+    }
+
     #[test]
     fn write_roots_get_path_scoped_sids() {
         let temp = tempfile::tempdir().expect("tempdir");
