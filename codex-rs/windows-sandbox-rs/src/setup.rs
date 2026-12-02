@@ -2805,6 +2805,42 @@ mod tests {
     }
 
     #[test]
+    fn payload_deny_write_paths_cover_codex_home_under_a_write_root() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ancestor_root = tmp.path().join("ancestor-root");
+        let codex_home = ancestor_root.join("nested").join("codex-home");
+        let command_cwd = tmp.path().join("workspace");
+        fs::create_dir_all(&codex_home).expect("create codex home");
+        fs::create_dir_all(&command_cwd).expect("create workspace");
+        let writable_roots = vec![
+            AbsolutePathBuf::from_absolute_path(&ancestor_root).expect("absolute writable root"),
+        ];
+        let permission_profile = workspace_write_profile(
+            &writable_roots,
+            /*exclude_tmpdir_env_var*/ true,
+            /*exclude_slash_tmp*/ true,
+        );
+        let workspace_roots = workspace_roots_for(command_cwd.as_path());
+        let permissions = permissions_for(&permission_profile, workspace_roots.as_slice());
+        let request = super::SandboxSetupRequest {
+            permissions: &permissions,
+            command_cwd: &command_cwd,
+            env_map: &HashMap::new(),
+            codex_home: &codex_home,
+            proxy_enforced: false,
+        };
+
+        let deny_write_paths = super::build_payload_deny_write_paths(&request, None);
+
+        let canonical_home = dunce::canonicalize(&codex_home).expect("canonical codex home");
+        assert!(
+            deny_write_paths.contains(&canonical_home),
+            "CODEX_HOME under write root {} is not denied: {deny_write_paths:?}",
+            ancestor_root.display()
+        );
+    }
+
+    #[test]
     fn full_read_roots_preserve_legacy_platform_defaults() {
         let tmp = TempDir::new().expect("tempdir");
         let codex_home = tmp.path().join("codex-home");

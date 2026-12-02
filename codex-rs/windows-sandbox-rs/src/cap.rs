@@ -354,4 +354,74 @@ mod tests {
         let caps = load_or_create_cap_sids(&codex_home).expect("load caps");
         assert_eq!(caps.write_deny_by_cwd.len(), 2);
     }
+    #[test]
+    fn concurrent_sid_creation_keeps_every_entry_and_the_base_sids() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let codex_home = temp.path().join("codex-home");
+        std::fs::create_dir_all(&codex_home).expect("create codex home");
+        let base = load_or_create_cap_sids(&codex_home).expect("initial caps");
+
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 25;
+        let handles: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let codex_home = codex_home.clone();
+                let root = temp.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let mut got = Vec::new();
+                    for round in 0..ROUNDS {
+                        let cwd = root.join(format!("cwd-{writer}-{round}"));
+                        let extra = root.join(format!("extra-{writer}-{round}"));
+                        let cwd_sid = workspace_cap_sid_for_cwd(&codex_home, &cwd)
+                            .expect("workspace sid");
+                        let root_sid = writable_root_cap_sid_for_path(&codex_home, &extra)
+                            .expect("root sid");
+                        got.push((cwd, cwd_sid, extra, root_sid));
+                    }
+                    got
+                })
+            })
+            .collect();
+        let got: Vec<_> = handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("writer thread"))
+            .collect();
+
+        let after = load_or_create_cap_sids(&codex_home).expect("final caps");
+        assert_eq!(after.workspace, base.workspace, "base workspace SID changed");
+        assert_eq!(after.readonly, base.readonly, "base readonly SID changed");
+        let lost = got
+            .iter()
+            .filter(|(cwd, cwd_sid, extra, root_sid)| {
+                workspace_cap_sid_for_cwd(&codex_home, cwd).ok().as_ref() != Some(cwd_sid)
+                    || writable_root_cap_sid_for_path(&codex_home, extra).ok().as_ref()
+                        != Some(root_sid)
+            })
+            .count();
+        assert_eq!(lost, 0, "entries lost or changed out of {}", got.len());
+    }
+
+    #[test]
+    fn rewriting_keeps_fields_this_binary_does_not_know() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let codex_home = temp.path().join("codex-home");
+        std::fs::create_dir_all(&codex_home).expect("create codex home");
+        let file = super::cap_sid_file(&codex_home);
+        std::fs::write(
+            &file,
+            r#"{"workspace":"S-1-5-21-1-2-3-4","readonly":"S-1-5-21-5-6-7-8","future_map":{"k":"S-1-5-21-9-9-9-9"}}"#,
+        )
+        .expect("seed cap_sid");
+
+        workspace_cap_sid_for_cwd(&codex_home, &temp.path().join("cwd")).expect("add entry");
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).expect("read cap_sid"))
+                .expect("parse cap_sid");
+        assert_eq!(
+            saved.get("future_map"),
+            Some(&serde_json::json!({"k": "S-1-5-21-9-9-9-9"})),
+            "a newer binary's map was dropped"
+        );
+    }
 }
