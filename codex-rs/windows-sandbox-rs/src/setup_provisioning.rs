@@ -39,7 +39,8 @@ use crate::setup_log_writer;
 use crate::string_from_sid_bytes;
 use crate::sync_persistent_deny_read_acls;
 use crate::to_wide;
-use crate::workspace_write_cap_sid_for_root_in;
+use crate::workspace_write_cap_sid_for_root;
+use crate::workspace_write_cap_sids_for_roots;
 use crate::workspace_write_root_overlaps_path;
 use crate::write_file_atomically;
 use crate::write_setup_error_report;
@@ -179,35 +180,22 @@ fn workspace_write_cap_sids_for_path(
     write_roots: &[PathBuf],
     path: &Path,
 ) -> Result<Vec<String>> {
-    let mut sid_strs = Vec::new();
-    for root in write_roots {
-        if workspace_write_root_overlaps_path(root, path) {
-            sid_strs.push(workspace_write_cap_sid_for_root_in(
-                codex_home,
-                command_cwd,
-                root,
-                write_roots,
-            )?);
-        }
+    if write_roots.is_empty() {
+        return Ok(vec![workspace_write_cap_sid_for_root(
+            codex_home,
+            command_cwd,
+            command_cwd,
+        )?]);
     }
+    let root_sids = workspace_write_cap_sids_for_roots(codex_home, command_cwd, write_roots)?;
+    let mut sid_strs: Vec<String> = write_roots
+        .iter()
+        .zip(&root_sids)
+        .filter(|(root, _)| workspace_write_root_overlaps_path(root, path))
+        .map(|(_, sid)| sid.clone())
+        .collect();
     if sid_strs.is_empty() {
-        if write_roots.is_empty() {
-            sid_strs.push(workspace_write_cap_sid_for_root_in(
-                codex_home,
-                command_cwd,
-                command_cwd,
-                write_roots,
-            )?);
-        } else {
-            for root in write_roots {
-                sid_strs.push(workspace_write_cap_sid_for_root_in(
-                    codex_home,
-                    command_cwd,
-                    root,
-                    write_roots,
-                )?);
-            }
-        }
+        sid_strs = root_sids;
     }
     // Roots that share a SID (children of a profile cwd) would otherwise repeat it once per root.
     let mut seen = HashSet::new();
@@ -1045,7 +1033,12 @@ fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Res
 
     let mut seen_deny_paths: HashSet<PathBuf> = HashSet::new();
     let mut seen_write_roots: HashSet<PathBuf> = HashSet::new();
-    for root in &payload.write_roots {
+    let write_root_sids = workspace_write_cap_sids_for_roots(
+        &payload.codex_home,
+        &payload.command_cwd,
+        &payload.write_roots,
+    )?;
+    for (root, root_cap_sid_str) in payload.write_roots.iter().zip(&write_root_sids) {
         if !seen_write_roots.insert(root.clone()) {
             continue;
         }
@@ -1056,14 +1049,8 @@ fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Res
             )?;
             continue;
         }
-        let root_cap_sid_str = workspace_write_cap_sid_for_root_in(
-            &payload.codex_home,
-            &payload.command_cwd,
-            root,
-            &payload.write_roots,
-        )?;
         let root_cap_psid = unsafe {
-            convert_string_sid_to_sid(&root_cap_sid_str)
+            convert_string_sid_to_sid(root_cap_sid_str)
                 .ok_or_else(|| anyhow::anyhow!("convert write root capability SID failed"))?
         };
         let need_grant =
@@ -1091,7 +1078,7 @@ fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Res
                     root.display()
                 ),
             )?;
-            grant_tasks.push((root.clone(), root_cap_sid_str));
+            grant_tasks.push((root.clone(), root_cap_sid_str.clone()));
         }
     }
 
@@ -1259,7 +1246,7 @@ mod tests {
     use crate::path_mask_allows;
     use crate::path_write_aces_need_refresh;
     use crate::workspace_write_cap_sid_for_root;
-    use crate::workspace_write_cap_sid_for_root_in;
+    use crate::workspace_write_cap_sids_for_roots;
     use codex_otel::StatsigMetricsSettings;
     use pretty_assertions::assert_eq;
     use serde_json::json;
@@ -1562,9 +1549,9 @@ mod tests {
 
         let workspace_sid = workspace_write_cap_sid_for_root(&codex_home, &profile, &profile)
             .expect("workspace sid");
-        let children_sid =
-            workspace_write_cap_sid_for_root_in(&codex_home, &profile, &children[0], &children)
-                .expect("children sid");
+        let children_sid = workspace_write_cap_sids_for_roots(&codex_home, &profile, &children)
+            .expect("children sids")
+            .remove(0);
 
         let deny_sids =
             workspace_write_cap_sids_for_path(&codex_home, &profile, &children, &protected_dir)

@@ -5,7 +5,7 @@ use crate::acl::ensure_allow_write_aces;
 use crate::allow::AllowDenyPaths;
 use crate::allow::compute_allow_paths_for_permissions;
 use crate::cap::load_or_create_cap_sids;
-use crate::cap::workspace_write_cap_sid_for_root_in;
+use crate::cap::workspace_write_cap_sids_for_roots;
 use crate::cap::workspace_write_root_contains_path;
 use crate::cap::workspace_write_root_overlaps_path;
 use crate::cap::workspace_write_root_specificity;
@@ -213,15 +213,11 @@ pub(crate) fn root_capability_sids(
     roots.sort_by_key(|root| canonicalize_path(root.as_path()));
     roots.dedup_by(|a, b| canonicalize_path(a.as_path()) == canonicalize_path(b.as_path()));
 
+    let sid_strs = workspace_write_cap_sids_for_roots(codex_home, cwd, &roots)?;
     let mut out = Vec::with_capacity(roots.len());
-    for root in &roots {
-        let sid_str = workspace_write_cap_sid_for_root_in(codex_home, cwd, root, &roots)?;
+    for (root, sid_str) in roots.into_iter().zip(sid_strs) {
         let sid = LocalSid::from_string(&sid_str)?;
-        out.push(RootCapabilitySid {
-            root: root.clone(),
-            sid,
-            sid_str,
-        });
+        out.push(RootCapabilitySid { root, sid, sid_str });
     }
     Ok(out)
 }

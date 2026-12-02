@@ -254,7 +254,7 @@ pub use cap::workspace_cap_sid_for_cwd;
 #[cfg(target_os = "windows")]
 pub use cap::workspace_write_cap_sid_for_root;
 #[cfg(target_os = "windows")]
-pub use cap::workspace_write_cap_sid_for_root_in;
+pub use cap::workspace_write_cap_sids_for_roots;
 #[cfg(target_os = "windows")]
 pub use cap::workspace_write_root_contains_path;
 #[cfg(target_os = "windows")]

@@ -32,7 +32,7 @@ pub struct CapSids {
     pub writable_root_by_path: HashMap<String, String>,
     /// Capability SIDs shared by a set of write roots that are all direct children of the CWD
     /// (a split user-profile CWD), keyed by the CWD and that exact set. See
-    /// `workspace_write_cap_sid_for_root_in`.
+    /// `workspace_write_cap_sids_for_roots`.
     #[serde(default)]
     pub cwd_children_by_set: HashMap<String, String>,
 }
@@ -126,10 +126,12 @@ pub fn workspace_write_cap_sid_for_root(
     cwd: &Path,
     root: &Path,
 ) -> Result<String> {
-    workspace_write_cap_sid_for_root_in(codex_home, cwd, root, std::slice::from_ref(&root))
+    let mut sids = workspace_write_cap_sids_for_roots(codex_home, cwd, &[root])?;
+    Ok(sids.remove(0))
 }
 
-/// Returns the capability SID for `root`, one of a sandbox's `write_roots`.
+/// Returns one capability SID per entry of `write_roots`, in order: every write root of one
+/// sandbox. Setup (for its ACEs) and token creation must pass the same roots.
 ///
 /// A user-profile cwd is split into one write root per profile child. Giving each child its own
 /// SID means a deny carveout outside those roots (such as `~/.codex`) collects one inheritable
@@ -140,42 +142,60 @@ pub fn workspace_write_cap_sid_for_root(
 /// its allow ACEs in place, so a SID shared by every child of the cwd would let a later sandbox
 /// allowed only `cwd\B` keep writing `cwd\A`, granted to an earlier sandbox. A sandbox whose
 /// children differ gets a different SID, and a lone child keeps its own path-scoped SID.
-pub fn workspace_write_cap_sid_for_root_in<P: AsRef<Path>>(
+///
+/// A root is a child of the cwd by its canonical path, so a profile entry that is a junction to
+/// somewhere else is not one, however the caller spelled it. Each root is canonicalized once.
+pub fn workspace_write_cap_sids_for_roots<P: AsRef<Path>>(
     codex_home: &Path,
     cwd: &Path,
-    root: &Path,
     write_roots: &[P],
-) -> Result<String> {
+) -> Result<Vec<String>> {
     let cwd_key = canonical_path_key(cwd);
-    if canonical_path_key(root) == cwd_key {
-        return workspace_cap_sid_for_cwd(codex_home, cwd);
+    let keys: Vec<String> = write_roots
+        .iter()
+        .map(|root| canonical_path_key(root.as_ref()))
+        .collect();
+    let is_child: Vec<bool> = keys
+        .iter()
+        .map(|key| is_direct_child_key(key, &cwd_key))
+        .collect();
+    let mut children: Vec<&str> = keys
+        .iter()
+        .zip(&is_child)
+        .filter(|(_, child)| **child)
+        .map(|(key, _)| key.as_str())
+        .collect();
+    children.sort_unstable();
+    children.dedup();
+    let children_sid = if children.len() > 1 {
+        Some(cwd_children_cap_sid(codex_home, &cwd_key, &children)?)
+    } else {
+        None
+    };
+
+    let mut sids = Vec::with_capacity(write_roots.len());
+    for ((root, key), child) in write_roots.iter().zip(&keys).zip(&is_child) {
+        let sid = match &children_sid {
+            _ if *key == cwd_key => workspace_cap_sid_for_cwd(codex_home, cwd)?,
+            Some(shared) if *child => shared.clone(),
+            _ => writable_root_cap_sid_for_path(codex_home, root.as_ref())?,
+        };
+        sids.push(sid);
     }
-    if is_direct_child_of(root, &cwd_key) {
-        let mut children: Vec<String> = write_roots
-            .iter()
-            .map(|candidate| candidate.as_ref())
-            .filter(|candidate| is_direct_child_of(candidate, &cwd_key))
-            .map(canonical_path_key)
-            .collect();
-        children.sort();
-        children.dedup();
-        if children.len() > 1 {
-            return cwd_children_cap_sid(codex_home, &cwd_key, &children);
-        }
-    }
-    writable_root_cap_sid_for_path(codex_home, root)
+    Ok(sids)
 }
 
-fn is_direct_child_of(root: &Path, cwd_key: &str) -> bool {
-    root.parent()
-        .is_some_and(|parent| canonical_path_key(parent) == cwd_key)
+/// Whether canonical key `key` names a direct child of canonical key `cwd_key`.
+fn is_direct_child_key(key: &str, cwd_key: &str) -> bool {
+    key.rsplit_once('/')
+        .is_some_and(|(parent, name)| !name.is_empty() && parent == cwd_key.trim_end_matches('/'))
 }
 
 /// Returns the SID shared by exactly this set of cwd children, creating and persisting it if
 /// missing. The map key holds the cwd and a digest of the children, not the children themselves,
 /// so a profile with hundreds of top-level entries does not grow the cap SID file by kilobytes
 /// for each set it has seen.
-fn cwd_children_cap_sid(codex_home: &Path, cwd_key: &str, children: &[String]) -> Result<String> {
+fn cwd_children_cap_sid(codex_home: &Path, cwd_key: &str, children: &[&str]) -> Result<String> {
     let key = format!("{cwd_key}|{}|{}", children.len(), children_digest(children));
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
@@ -190,7 +210,7 @@ fn cwd_children_cap_sid(codex_home: &Path, cwd_key: &str, children: &[String]) -
 
 /// 128-bit FNV-1a over the sorted children, each terminated by a NUL (which no path contains).
 /// It only needs to be stable across builds, which std's `DefaultHasher` does not promise.
-fn children_digest(children: &[String]) -> String {
+fn children_digest(children: &[&str]) -> String {
     const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
     const PRIME: u128 = 0x0000000001000000000000000000013b;
     let mut hash = OFFSET;
@@ -221,7 +241,7 @@ mod tests {
     use super::load_or_create_cap_sids;
     use super::workspace_cap_sid_for_cwd;
     use super::workspace_write_cap_sid_for_root;
-    use super::workspace_write_cap_sid_for_root_in;
+    use super::workspace_write_cap_sids_for_roots;
     use super::writable_root_cap_sid_for_path;
     use pretty_assertions::assert_eq;
     use std::path::PathBuf;
@@ -297,13 +317,13 @@ mod tests {
         std::fs::write(&child_file, "x").expect("create child file");
 
         let split = vec![child_dir.clone(), child_file.clone(), grandchild.clone()];
-        let sid_in_split = |root: &PathBuf| {
-            workspace_write_cap_sid_for_root_in(&codex_home, &profile, root, &split)
-                .expect("sid in split")
-        };
-        let dir_sid = sid_in_split(&child_dir);
-        let file_sid = sid_in_split(&child_file);
-        let grandchild_sid = sid_in_split(&grandchild);
+        let split_sids =
+            workspace_write_cap_sids_for_roots(&codex_home, &profile, &split).expect("split sids");
+        let (dir_sid, file_sid, grandchild_sid) = (
+            split_sids[0].clone(),
+            split_sids[1].clone(),
+            split_sids[2].clone(),
+        );
         let workspace_sid =
             workspace_write_cap_sid_for_root(&codex_home, &profile, &profile).expect("cwd sid");
 
@@ -314,16 +334,16 @@ mod tests {
         assert_ne!(grandchild_sid, dir_sid);
         let reordered = vec![grandchild.clone(), child_file.clone(), child_dir.clone()];
         assert_eq!(
-            workspace_write_cap_sid_for_root_in(&codex_home, &profile, &child_dir, &reordered)
-                .expect("reordered sid"),
-            dir_sid
+            workspace_write_cap_sids_for_roots(&codex_home, &profile, &reordered)
+                .expect("reordered sids"),
+            vec![grandchild_sid, file_sid, dir_sid.clone()]
         );
 
         // A different set of children, or a lone child, gets a SID of its own.
         let wider = vec![child_dir.clone(), child_file.clone(), other_dir];
-        let wider_sid =
-            workspace_write_cap_sid_for_root_in(&codex_home, &profile, &child_dir, &wider)
-                .expect("wider sid");
+        let wider_sid = workspace_write_cap_sids_for_roots(&codex_home, &profile, &wider)
+            .expect("wider sids")
+            .remove(0);
         assert_ne!(wider_sid, dir_sid);
         let lone_sid =
             workspace_write_cap_sid_for_root(&codex_home, &profile, &child_dir).expect("lone sid");
@@ -336,5 +356,54 @@ mod tests {
 
         let caps = load_or_create_cap_sids(&codex_home).expect("load caps");
         assert_eq!(caps.cwd_children_by_set.len(), 2);
+    }
+
+    /// Setup canonicalizes the roots it is given; token creation may hold them as profile
+    /// expansion spelled them. A profile entry that is a junction to somewhere else must not
+    /// count as a child of the cwd in one list and not the other, or the token's shared SID is
+    /// one setup never granted.
+    #[test]
+    fn junction_profile_entry_is_not_a_cwd_child() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let codex_home = temp.path().join("codex-home");
+        let profile = temp.path().join("profile");
+        let child_a = profile.join("A");
+        let child_b = profile.join("B");
+        let target = temp.path().join("elsewhere");
+        let junction = profile.join("J");
+        for dir in [&codex_home, &child_a, &child_b, &target] {
+            std::fs::create_dir_all(dir).expect("create dir");
+        }
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junction)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+
+        let as_spelled = workspace_write_cap_sids_for_roots(
+            &codex_home,
+            &profile,
+            &[child_a.clone(), child_b.clone(), junction],
+        )
+        .expect("spelled sids");
+        let canonical = workspace_write_cap_sids_for_roots(
+            &codex_home,
+            &profile,
+            &[
+                child_a,
+                child_b,
+                dunce::canonicalize(&target).expect("canonical target"),
+            ],
+        )
+        .expect("canonical sids");
+
+        assert_eq!(as_spelled, canonical);
+        assert_eq!(as_spelled[0], as_spelled[1]);
+        assert_ne!(as_spelled[2], as_spelled[0]);
     }
 }
