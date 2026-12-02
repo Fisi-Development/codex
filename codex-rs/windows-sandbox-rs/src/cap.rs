@@ -1,4 +1,4 @@
-use crate::path_normalization::canonical_path_key;
+use crate::path_normalization::cap_sid_path_key;
 use crate::path_normalization::canonicalize_path;
 use anyhow::Context;
 use anyhow::Result;
@@ -16,7 +16,7 @@ use std::path::PathBuf;
 pub struct CapSids {
     pub workspace: String,
     pub readonly: String,
-    /// Per-workspace capability SIDs keyed by canonicalized CWD string.
+    /// Per-workspace capability SIDs keyed by `cap_sid_path_key` of the CWD.
     ///
     /// This is used to isolate workspaces from other workspace sandbox writes and to
     /// apply per-workspace denies (e.g. protect `CWD/.codex`)
@@ -97,7 +97,7 @@ pub fn load_or_create_cap_sids(codex_home: &Path) -> Result<CapSids> {
 pub fn workspace_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String> {
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = canonical_path_key(cwd);
+    let key = cap_sid_path_key(cwd);
     if let Some(sid) = caps.workspace_by_cwd.get(&key) {
         return Ok(sid.clone());
     }
@@ -111,7 +111,7 @@ pub fn workspace_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String
 pub fn writable_root_cap_sid_for_path(codex_home: &Path, root: &Path) -> Result<String> {
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = canonical_path_key(root);
+    let key = cap_sid_path_key(root);
     if let Some(sid) = caps.writable_root_by_path.get(&key) {
         return Ok(sid.clone());
     }
@@ -144,11 +144,11 @@ pub fn workspace_write_cap_sids_for_roots<P: AsRef<Path>>(
     cwd: &Path,
     write_roots: &[P],
 ) -> Result<Vec<String>> {
-    let cwd_key = canonical_path_key(cwd);
+    let cwd_key = cap_sid_path_key(cwd);
     let mut sids = Vec::with_capacity(write_roots.len());
     for root in write_roots {
         let root = root.as_ref();
-        let sid = if canonical_path_key(root) == cwd_key {
+        let sid = if cap_sid_path_key(root) == cwd_key {
             workspace_cap_sid_for_cwd(codex_home, cwd)?
         } else {
             writable_root_cap_sid_for_path(codex_home, root)?
@@ -169,7 +169,7 @@ pub fn workspace_write_cap_sids_for_roots<P: AsRef<Path>>(
 pub fn workspace_write_deny_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String> {
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = canonical_path_key(cwd);
+    let key = cap_sid_path_key(cwd);
     if let Some(sid) = caps.write_deny_by_cwd.get(&key) {
         return Ok(sid.clone());
     }
