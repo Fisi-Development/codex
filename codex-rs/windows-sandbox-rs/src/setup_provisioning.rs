@@ -13,8 +13,8 @@ use crate::SetupErrorCode;
 use crate::SetupErrorReport;
 use crate::SetupFailure;
 use crate::SetupRuntime;
-use crate::acquire_sandbox_setup_lock;
 use crate::acl::add_deny_write_aces;
+use crate::acquire_sandbox_setup_lock;
 use crate::convert_string_sid_to_sid;
 use crate::ensure_allow_mask_aces_with_inheritance;
 use crate::ensure_allow_write_aces;
@@ -39,7 +39,7 @@ use crate::setup_log_writer;
 use crate::string_from_sid_bytes;
 use crate::sync_persistent_deny_read_acls;
 use crate::to_wide;
-use crate::workspace_write_cap_sid_for_root;
+use crate::workspace_write_cap_sid_for_root_in;
 use crate::workspace_write_root_overlaps_path;
 use crate::write_file_atomically;
 use crate::write_setup_error_report;
@@ -182,26 +182,29 @@ fn workspace_write_cap_sids_for_path(
     let mut sid_strs = Vec::new();
     for root in write_roots {
         if workspace_write_root_overlaps_path(root, path) {
-            sid_strs.push(workspace_write_cap_sid_for_root(
+            sid_strs.push(workspace_write_cap_sid_for_root_in(
                 codex_home,
                 command_cwd,
                 root,
+                write_roots,
             )?);
         }
     }
     if sid_strs.is_empty() {
         if write_roots.is_empty() {
-            sid_strs.push(workspace_write_cap_sid_for_root(
+            sid_strs.push(workspace_write_cap_sid_for_root_in(
                 codex_home,
                 command_cwd,
                 command_cwd,
+                write_roots,
             )?);
         } else {
             for root in write_roots {
-                sid_strs.push(workspace_write_cap_sid_for_root(
+                sid_strs.push(workspace_write_cap_sid_for_root_in(
                     codex_home,
                     command_cwd,
                     root,
+                    write_roots,
                 )?);
             }
         }
@@ -1053,8 +1056,12 @@ fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Res
             )?;
             continue;
         }
-        let root_cap_sid_str =
-            workspace_write_cap_sid_for_root(&payload.codex_home, &payload.command_cwd, root)?;
+        let root_cap_sid_str = workspace_write_cap_sid_for_root_in(
+            &payload.codex_home,
+            &payload.command_cwd,
+            root,
+            &payload.write_roots,
+        )?;
         let root_cap_psid = unsafe {
             convert_string_sid_to_sid(&root_cap_sid_str)
                 .ok_or_else(|| anyhow::anyhow!("convert write root capability SID failed"))?
@@ -1252,6 +1259,7 @@ mod tests {
     use crate::path_mask_allows;
     use crate::path_write_aces_need_refresh;
     use crate::workspace_write_cap_sid_for_root;
+    use crate::workspace_write_cap_sid_for_root_in;
     use codex_otel::StatsigMetricsSettings;
     use pretty_assertions::assert_eq;
     use serde_json::json;
@@ -1537,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn deny_path_outside_profile_children_uses_one_workspace_sid() {
+    fn deny_path_outside_profile_children_uses_one_shared_sid() {
         let temp = tempfile::tempdir().expect("tempdir");
         let codex_home = temp.path().join("codex-home");
         let profile = temp.path().join("profile");
@@ -1554,11 +1562,15 @@ mod tests {
 
         let workspace_sid = workspace_write_cap_sid_for_root(&codex_home, &profile, &profile)
             .expect("workspace sid");
+        let children_sid =
+            workspace_write_cap_sid_for_root_in(&codex_home, &profile, &children[0], &children)
+                .expect("children sid");
 
         let deny_sids =
             workspace_write_cap_sids_for_path(&codex_home, &profile, &children, &protected_dir)
                 .expect("deny sids");
 
-        assert_eq!(deny_sids, vec![workspace_sid]);
+        assert_eq!(deny_sids, vec![children_sid.clone()]);
+        assert_ne!(children_sid, workspace_sid);
     }
 }
