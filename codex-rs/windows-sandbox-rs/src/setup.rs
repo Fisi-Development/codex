@@ -27,6 +27,7 @@ use crate::logging::current_log_file_path;
 use crate::logging::log_note;
 use crate::path_normalization::canonical_path_key;
 use crate::path_normalization::canonicalize_path;
+use crate::path_normalization::path_identity_key;
 use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
 use crate::setup_error::SetupErrorCode;
 use crate::setup_error::SetupFailure;
@@ -1361,20 +1362,29 @@ fn expand_user_profile_root(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     expand_user_profile_root_for(roots, Path::new(&user_profile))
 }
 
+/// Replaces a write root that is the user profile with the profile's children. This step adds
+/// write roots, so matching and deduplication use `path_identity_key`: a folded match would expand a
+/// distinct case-twin of the profile (`C:\Users\royal` beside `C:\Users\Royal` in a
+/// case-sensitive directory) into the real profile's children, and a folded dedup would drop one
+/// of two authorized twins.
 fn expand_user_profile_root_for(roots: Vec<PathBuf>, user_profile: &Path) -> Vec<PathBuf> {
-    let user_profile_key = canonical_path_key(user_profile);
+    let user_profile_key = path_identity_key(user_profile);
     let mut expanded = Vec::new();
     for root in roots {
-        if canonical_path_key(&root) == user_profile_key {
+        if path_identity_key(&root) == user_profile_key {
             expanded.extend(profile_read_roots(user_profile));
         } else {
             expanded.push(root);
         }
     }
 
-    expanded.sort_by_key(|root| canonical_path_key(root));
-    expanded.dedup_by(|a, b| canonical_path_key(a.as_path()) == canonical_path_key(b.as_path()));
-    expanded
+    let mut keyed: Vec<(String, PathBuf)> = expanded
+        .into_iter()
+        .map(|root| (path_identity_key(&root), root))
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.dedup_by(|a, b| a.0 == b.0);
+    keyed.into_iter().map(|(_, root)| root).collect()
 }
 
 fn filter_user_profile_root(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -2250,6 +2260,38 @@ mod tests {
                 "offline firewall settings changed (stored_ports=[3128], desired_ports=[1081, 8080], stored_allow_local_binding=false, desired_allow_local_binding=true)"
                     .to_string()
             )
+        );
+    }
+
+    #[test]
+    fn profile_case_twin_is_not_expanded_and_root_twins_both_survive() {
+        let tmp = TempDir::new().expect("tempdir");
+        let users = tmp.path().join("Users");
+        if crate::path_normalization::make_case_sensitive_dir_for_test(&users).is_none() {
+            return;
+        }
+        let profile = users.join("Royal");
+        let twin = users.join("royal");
+        fs::create_dir_all(profile.join("Documents")).expect("create profile child");
+        fs::create_dir_all(&twin).expect("create twin");
+        let profile = dunce::canonicalize(&profile).expect("canonical profile");
+        let twin = dunce::canonicalize(&twin).expect("canonical twin");
+        assert_ne!(profile, twin, "the directory did not become case-sensitive");
+
+        // A write root on the twin must stay the twin, not become the real profile's children.
+        assert_eq!(
+            super::expand_user_profile_root_for(vec![twin.clone()], &profile),
+            vec![twin.clone()]
+        );
+        // Two authorized twins are two roots, not one deduplicated root.
+        let upper = users.join("Foo");
+        let lower = users.join("foo");
+        fs::create_dir_all(&upper).expect("create Foo");
+        fs::create_dir_all(&lower).expect("create foo");
+        assert_eq!(
+            super::expand_user_profile_root_for(vec![upper.clone(), lower.clone()], &profile).len(),
+            2,
+            "case twins Foo and foo were deduplicated into one root"
         );
     }
 

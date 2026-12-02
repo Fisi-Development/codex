@@ -1,5 +1,5 @@
-use crate::path_normalization::cap_sid_path_key;
 use crate::path_normalization::canonicalize_path;
+use crate::path_normalization::path_identity_key;
 use anyhow::Context;
 use anyhow::Result;
 use rand::RngCore;
@@ -16,7 +16,7 @@ use std::path::PathBuf;
 pub struct CapSids {
     pub workspace: String,
     pub readonly: String,
-    /// Per-workspace capability SIDs keyed by `cap_sid_path_key` of the CWD.
+    /// Per-workspace capability SIDs keyed by `path_identity_key` of the CWD.
     ///
     /// This is used to isolate workspaces from other workspace sandbox writes and to
     /// apply per-workspace denies (e.g. protect `CWD/.codex`)
@@ -97,7 +97,7 @@ pub fn load_or_create_cap_sids(codex_home: &Path) -> Result<CapSids> {
 pub fn workspace_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String> {
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = cap_sid_path_key(cwd);
+    let key = path_identity_key(cwd);
     if let Some(sid) = caps.workspace_by_cwd.get(&key) {
         return Ok(sid.clone());
     }
@@ -111,7 +111,7 @@ pub fn workspace_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String
 pub fn writable_root_cap_sid_for_path(codex_home: &Path, root: &Path) -> Result<String> {
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = cap_sid_path_key(root);
+    let key = path_identity_key(root);
     if let Some(sid) = caps.writable_root_by_path.get(&key) {
         return Ok(sid.clone());
     }
@@ -144,11 +144,11 @@ pub fn workspace_write_cap_sids_for_roots<P: AsRef<Path>>(
     cwd: &Path,
     write_roots: &[P],
 ) -> Result<Vec<String>> {
-    let cwd_key = cap_sid_path_key(cwd);
+    let cwd_key = path_identity_key(cwd);
     let mut sids = Vec::with_capacity(write_roots.len());
     for root in write_roots {
         let root = root.as_ref();
-        let sid = if cap_sid_path_key(root) == cwd_key {
+        let sid = if path_identity_key(root) == cwd_key {
             workspace_cap_sid_for_cwd(codex_home, cwd)?
         } else {
             writable_root_cap_sid_for_path(codex_home, root)?
@@ -169,7 +169,7 @@ pub fn workspace_write_cap_sids_for_roots<P: AsRef<Path>>(
 pub fn workspace_write_deny_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String> {
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = cap_sid_path_key(cwd);
+    let key = path_identity_key(cwd);
     if let Some(sid) = caps.write_deny_by_cwd.get(&key) {
         return Ok(sid.clone());
     }
@@ -212,13 +212,17 @@ pub fn workspace_write_root_specificity(root: &Path) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::cap_sid_file;
     use super::load_or_create_cap_sids;
+    use super::persist_caps;
     use super::workspace_cap_sid_for_cwd;
     use super::workspace_write_cap_sid_for_root;
     use super::workspace_write_cap_sids_for_roots;
     use super::workspace_write_deny_cap_sid_for_cwd;
     use super::workspace_write_token_cap_sids;
     use super::writable_root_cap_sid_for_path;
+    use crate::path_normalization::canonical_path_key;
+    use crate::path_normalization::make_case_sensitive_dir_for_test;
     use pretty_assertions::assert_eq;
     use std::path::PathBuf;
 
@@ -250,29 +254,13 @@ mod tests {
         assert_eq!(caps.workspace_by_cwd.len(), 1);
     }
 
-    /// Makes `dir` case-sensitive with fsutil; `None` when this host refuses (no NTFS, or the
-    /// per-directory case-sensitivity flag is unavailable), so the caller skips.
-    fn make_case_sensitive_dir(dir: &std::path::Path) -> Option<()> {
-        std::fs::create_dir_all(dir).expect("create case-sensitive dir");
-        let status = std::process::Command::new("fsutil.exe")
-            .args(["file", "setCaseSensitiveInfo"])
-            .arg(dir)
-            .arg("enable")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .ok()?;
-        status.success().then_some(())
-    }
-
     #[test]
     fn names_differing_only_in_case_in_a_case_sensitive_dir_get_distinct_sids() {
         let temp = tempfile::tempdir().expect("tempdir");
         let codex_home = temp.path().join("codex-home");
         std::fs::create_dir_all(&codex_home).expect("create codex home");
         let parent = temp.path().join("cs");
-        if make_case_sensitive_dir(&parent).is_none() {
-            eprintln!("skipping: fsutil could not make {} case-sensitive", parent.display());
+        if make_case_sensitive_dir_for_test(&parent).is_none() {
             return;
         }
         let upper = parent.join("Foo");
@@ -284,6 +272,21 @@ mod tests {
             dunce::canonicalize(&lower).expect("canonical foo"),
             "the directory did not become case-sensitive"
         );
+        // An earlier build keyed both twins by the folded path and may have granted that SID on
+        // `Foo`. Neither twin may pick it up now.
+        let legacy_key = canonical_path_key(&lower);
+        let legacy_sid = "S-1-5-21-1-2-3-4".to_string();
+        let mut legacy = load_or_create_cap_sids(&codex_home).expect("load caps");
+        legacy
+            .writable_root_by_path
+            .insert(legacy_key.clone(), legacy_sid.clone());
+        legacy
+            .workspace_by_cwd
+            .insert(legacy_key.clone(), legacy_sid.clone());
+        legacy
+            .write_deny_by_cwd
+            .insert(legacy_key, legacy_sid.clone());
+        persist_caps(&cap_sid_file(&codex_home), &legacy).expect("write legacy caps");
 
         // A run allowed only `cwd\Foo`, then a run allowed only `cwd\foo`: setup leaves the first
         // run's allow ACE on Foo, so a shared SID would keep Foo writable in the second run.
@@ -293,13 +296,30 @@ mod tests {
 
         let upper_cwd = workspace_cap_sid_for_cwd(&codex_home, &upper).expect("Foo cwd sid");
         let lower_cwd = workspace_cap_sid_for_cwd(&codex_home, &lower).expect("foo cwd sid");
-        assert_ne!(upper_cwd, lower_cwd, "cwd Foo and cwd foo share a workspace SID");
+        assert_ne!(
+            upper_cwd, lower_cwd,
+            "cwd Foo and cwd foo share a workspace SID"
+        );
 
         let upper_deny =
             workspace_write_deny_cap_sid_for_cwd(&codex_home, &upper).expect("Foo deny sid");
         let lower_deny =
             workspace_write_deny_cap_sid_for_cwd(&codex_home, &lower).expect("foo deny sid");
-        assert_ne!(upper_deny, lower_deny, "cwd Foo and cwd foo share a deny SID");
+        assert_ne!(
+            upper_deny, lower_deny,
+            "cwd Foo and cwd foo share a deny SID"
+        );
+
+        for sid in [
+            &upper_root,
+            &lower_root,
+            &upper_cwd,
+            &lower_cwd,
+            &upper_deny,
+            &lower_deny,
+        ] {
+            assert_ne!(sid, &legacy_sid, "a twin reused the folded pre-upgrade SID");
+        }
 
         // With cwd foo, the root Foo is another directory, not the cwd.
         let sids = workspace_write_cap_sids_for_roots(&codex_home, &lower, &[&upper, &lower])
@@ -355,7 +375,7 @@ mod tests {
             workspace_write_cap_sids_for_roots(&codex_home, &profile, &split).expect("split sids");
         // A new top-level entry in the profile must not change the retained children's SIDs:
         // a fresh SID means a fresh grant walk of every child.
-        let wider = vec![child_file.clone(), other_dir.clone(), child_dir.clone()];
+        let wider = vec![child_file, other_dir, child_dir.clone()];
         let wider_sids =
             workspace_write_cap_sids_for_roots(&codex_home, &profile, &wider).expect("wider sids");
 

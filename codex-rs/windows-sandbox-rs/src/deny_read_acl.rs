@@ -42,8 +42,16 @@ pub fn plan_deny_read_acl_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(planned)
 }
 
+/// Deduplicates on the exact spelling, never on a case fold: `Foo` and `foo` in a case-sensitive
+/// directory are two objects, and folding them would leave one without its deny-read ACE. In a
+/// case-insensitive directory both spellings name one object, which then gets the ACE twice.
 fn push_planned_path(planned: &mut Vec<PathBuf>, seen: &mut HashSet<String>, path: PathBuf) {
-    if seen.insert(lexical_path_key(&path)) {
+    let key = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    if seen.insert(key) {
         planned.push(path);
     }
 }
@@ -131,6 +139,27 @@ mod tests {
         .collect();
 
         assert_eq!(planned, expected);
+    }
+
+    #[test]
+    fn plan_keeps_both_case_twins_in_a_case_sensitive_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+        let parent = tmp.path().join("cs");
+        if crate::path_normalization::make_case_sensitive_dir_for_test(&parent).is_none() {
+            return;
+        }
+        let parent = dunce::canonicalize(&parent).expect("canonical parent");
+        let upper = parent.join("Secret");
+        let lower = parent.join("secret");
+        std::fs::create_dir(&upper).expect("create Secret");
+        std::fs::create_dir(&lower).expect("create secret");
+
+        let planned: HashSet<PathBuf> = plan_deny_read_acl_paths(&[upper.clone(), lower.clone()])
+            .expect("plan deny-read ACL")
+            .into_iter()
+            .collect();
+
+        assert_eq!(planned, HashSet::from([upper, lower]));
     }
 
     #[test]
