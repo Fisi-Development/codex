@@ -98,7 +98,7 @@ pub fn workspace_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
     let key = path_identity_key(cwd)
-        .with_context(|| format!("read case sensitivity along {}", cwd.display()))?;
+        .with_context(|| format!("resolve the capability SID key of {}", cwd.display()))?;
     if let Some(sid) = caps.workspace_by_cwd.get(&key) {
         return Ok(sid.clone());
     }
@@ -113,7 +113,7 @@ pub fn writable_root_cap_sid_for_path(codex_home: &Path, root: &Path) -> Result<
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
     let key = path_identity_key(root)
-        .with_context(|| format!("read case sensitivity along {}", root.display()))?;
+        .with_context(|| format!("resolve the capability SID key of {}", root.display()))?;
     if let Some(sid) = caps.writable_root_by_path.get(&key) {
         return Ok(sid.clone());
     }
@@ -147,12 +147,12 @@ pub fn workspace_write_cap_sids_for_roots<P: AsRef<Path>>(
     write_roots: &[P],
 ) -> Result<Vec<String>> {
     let cwd_key = path_identity_key(cwd)
-        .with_context(|| format!("read case sensitivity along {}", cwd.display()))?;
+        .with_context(|| format!("resolve the capability SID key of {}", cwd.display()))?;
     let mut sids = Vec::with_capacity(write_roots.len());
     for root in write_roots {
         let root = root.as_ref();
         let root_key = path_identity_key(root)
-            .with_context(|| format!("read case sensitivity along {}", root.display()))?;
+            .with_context(|| format!("resolve the capability SID key of {}", root.display()))?;
         let sid = if root_key == cwd_key {
             workspace_cap_sid_for_cwd(codex_home, cwd)?
         } else {
@@ -175,7 +175,7 @@ pub fn workspace_write_deny_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Re
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
     let key = path_identity_key(cwd)
-        .with_context(|| format!("read case sensitivity along {}", cwd.display()))?;
+        .with_context(|| format!("resolve the capability SID key of {}", cwd.display()))?;
     if let Some(sid) = caps.write_deny_by_cwd.get(&key) {
         return Ok(sid.clone());
     }

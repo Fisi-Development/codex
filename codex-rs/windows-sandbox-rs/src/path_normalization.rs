@@ -20,27 +20,21 @@ pub fn canonical_path_key(path: &Path) -> String {
 /// setCaseSensitiveInfo`, WSL-created trees). Those would share a SID, and setup never removes an
 /// allow ACE, so a later sandbox allowed only `foo` could keep writing `Foo`.
 ///
-/// The key is the folded key when every directory along the canonical path reports that it looks
-/// names up case-insensitively, or that its file system has no such flag (FAT, older or remote
-/// file systems: the behaviour before this key existed), so existing SID-map entries keep their
-/// keys. When a directory is case-sensitive the key is `cs:` plus the exact canonical path: twins
-/// get distinct keys that no earlier build wrote, so neither can pick up a SID a pre-upgrade run
-/// granted under the folded key. The decision reads the directories' flags, not how other
-/// spellings resolve, so junctions or twins named to look like case variants cannot steer it.
+/// The key is the folded key only when every directory along the canonical path reports that it
+/// looks names up case-insensitively, so existing SID-map entries on ordinary NTFS keep their
+/// keys. When a directory is case-sensitive, or its file system does not implement the query (a
+/// WinFsp volume can enforce ACLs and tell `Foo` from `foo` while refusing it), the key is `cs:`
+/// plus the exact canonical path: twins get distinct keys that no earlier build wrote, so neither
+/// can pick up a SID a pre-upgrade run granted under the folded key. The decision reads the
+/// directories' flags, not how other spellings resolve, so junctions or twins named to look like
+/// case variants cannot steer it.
 ///
-/// A flag that cannot be read (the directory does not open, or the query fails for another
-/// reason) is an error, never a guess: setup grants, deny carveouts and the launcher's token each
-/// derive a root's SID separately, and a guess that differed between those calls would put a deny
-/// on one SID while the token carries another. A canonical path that is not valid Unicode gets a
-/// `raw:` key of its bytes; a path that does not resolve gets an `unresolved:` key of its spelling
-/// (it has no ACL to share).
+/// A path that does not resolve, or a flag that cannot be read, is an error, never a guess: setup
+/// grants, deny carveouts and the launcher's token each derive a root's SID separately, and a
+/// guess that differed between those calls would put a deny on one SID while the token carries
+/// another. A canonical path that is not valid Unicode gets a `raw:` key of its bytes.
 pub fn path_identity_key(path: &Path) -> std::io::Result<String> {
-    let Ok(canonical) = dunce::canonicalize(path) else {
-        return Ok(format!(
-            "unresolved:{}",
-            path.to_string_lossy().replace('\\', "/")
-        ));
-    };
+    let canonical = dunce::canonicalize(path)?;
     let Some(text) = canonical.to_str() else {
         let hex: String = canonical
             .as_os_str()
@@ -62,8 +56,8 @@ pub fn path_identity_key(path: &Path) -> std::io::Result<String> {
 const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
 
 /// Reads the per-directory case-sensitivity flag, which governs how names inside `dir` are looked
-/// up. A file system that does not implement the query reports `false`, as every directory on it
-/// looked names up before the flag existed; any other failure is an error.
+/// up. A file system that does not implement the query reports `true`: it gives no evidence that
+/// lookups fold case. Any other failure is an error.
 fn dir_is_case_sensitive(dir: &Path) -> std::io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -105,7 +99,7 @@ fn dir_is_case_sensitive(dir: &Path) -> std::io::Result<bool> {
     ]
     .iter()
     .any(|code| err.raw_os_error() == Some(*code as i32));
-    if unsupported { Ok(false) } else { Err(err) }
+    if unsupported { Ok(true) } else { Err(err) }
 }
 
 /// Creates `dir` and makes it case-sensitive with fsutil. `None` when this host refuses (no NTFS,
