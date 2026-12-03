@@ -641,3 +641,43 @@ fn a_failed_state_save_keeps_a_reactivated_record() -> Result<()> {
     );
     Ok(())
 }
+
+/// A bookkeeping file that cannot be written fails the sync before any ACL
+/// changes, so no deny exists that neither file names.
+#[test]
+fn an_unwritable_record_fails_before_changing_acls() -> Result<()> {
+    let temp = TempDir::new()?;
+    fs::create_dir(sandbox_dir(temp.path()))?;
+    let sid_string = "S-1-5-21-10-20-30-49";
+    let sid = LocalSid::from_string(sid_string)?;
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    fs::create_dir(&second)?;
+    unsafe {
+        sync_persistent_deny_read_acls(
+            temp.path(),
+            sid_string,
+            std::slice::from_ref(&first),
+            sid.as_ptr(),
+        )
+    }?;
+    let retained_path = sandbox_dir(temp.path()).join(DENY_READ_ACL_RETAINED_FILE);
+    let holder = OpenOptions::new()
+        .access_mode(winfs::DELETE)
+        .share_mode(winfs::FILE_SHARE_READ | winfs::FILE_SHARE_WRITE | winfs::FILE_SHARE_DELETE)
+        .open(&retained_path)?;
+    unsafe {
+        sync_persistent_deny_read_acls(
+            temp.path(),
+            sid_string,
+            std::slice::from_ref(&second),
+            sid.as_ptr(),
+        )
+    }
+    .expect_err("an unwritable record must fail the sync");
+    drop(holder);
+    assert!(!has_read_deny(&second, &sid)?, "no deny was applied");
+    let state = load_state(&sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE))?;
+    assert_eq!(state.principals[sid_string], vec![first]);
+    Ok(())
+}

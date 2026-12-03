@@ -16,6 +16,8 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -82,6 +84,9 @@ pub unsafe fn sync_persistent_deny_read_acls(
         .cloned()
         .unwrap_or_default();
 
+    let mut retained_file = open_store_initialized::<RetainedDenyReadAcls>(&retained_path)?;
+    let mut state_file = open_store_initialized::<PersistentDenyReadAclState>(&state_path)?;
+
     let applied_paths = unsafe { apply_deny_read_acls(desired_paths, psid) }?;
     let desired_keys = applied_paths
         .iter()
@@ -136,11 +141,11 @@ pub unsafe fn sync_persistent_deny_read_acls(
         .cloned()
         .collect::<Vec<_>>();
     set_principal_paths(&mut retained.principals, principal_sid, interim_paths);
-    store_json(&retained_path, &retained)?;
-    store_state(&state_path, &state)?;
+    write_store(&mut retained_file, &retained_path, &retained)?;
+    write_store(&mut state_file, &state_path, &state)?;
     if !reactivated.is_empty() {
         set_principal_paths(&mut retained.principals, principal_sid, retained_paths);
-        store_json(&retained_path, &retained)?;
+        write_store(&mut retained_file, &retained_path, &retained)?;
     }
 
     Ok(applied_paths)
@@ -194,6 +199,7 @@ fn load_state(path: &Path) -> Result<PersistentDenyReadAclState> {
     load_json(path)
 }
 
+#[cfg(test)]
 fn store_state(path: &Path, state: &PersistentDenyReadAclState) -> Result<()> {
     store_json(path, state)
 }
@@ -241,14 +247,22 @@ fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     }
 }
 
+#[cfg(test)]
 fn store_json<T: Serialize>(path: &Path, state: &T) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(state).context("serialize deny-read ACL state")?;
-    (|| -> Result<()> {
+    let mut file = open_store(path)?;
+    write_store(&mut file, path, state)
+}
+
+/// Opens and validates a bookkeeping file for writing. Sync opens both files
+/// before changing any ACL, so a file it cannot write fails the launch before
+/// a deny exists that no record would name.
+fn open_store(path: &Path) -> Result<File> {
+    (|| -> Result<File> {
         // Recovery makes malformed files writable. Never follow the state leaf
         // or truncate it before checking the actual object. Resolve configured
         // parent paths normally, including junctions and volume GUIDs.
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut file = loop {
+        let file = loop {
             let opened = OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -268,6 +282,31 @@ fn store_json<T: Serialize>(path: &Path, state: &T) -> Result<()> {
             }
         };
         validate_state_file(&file)?;
+        Ok(file)
+    })()
+    .with_context(|| format!("write deny-read ACL state {}", path.display()))
+}
+
+/// Like `open_store`, but a file it had to create gets an empty document at
+/// once, so a launch that fails before saving leaves no zero-byte file for
+/// the next load to wait out as malformed.
+fn open_store_initialized<T: Serialize + Default>(path: &Path) -> Result<File> {
+    let mut file = open_store(path)?;
+    let empty = file
+        .metadata()
+        .with_context(|| format!("read deny-read ACL state {}", path.display()))?
+        .len()
+        == 0;
+    if empty {
+        write_store(&mut file, path, &T::default())?;
+    }
+    Ok(file)
+}
+
+fn write_store<T: Serialize>(file: &mut File, path: &Path, state: &T) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(state).context("serialize deny-read ACL state")?;
+    (|| -> Result<()> {
+        file.seek(SeekFrom::Start(0))?;
         file.write_all(&bytes)?;
         file.set_len(bytes.len() as u64)?;
         Ok(())
