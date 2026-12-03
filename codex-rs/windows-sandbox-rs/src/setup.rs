@@ -1387,12 +1387,18 @@ fn expand_user_profile_root_for(roots: Vec<PathBuf>, user_profile: &Path) -> Vec
     keyed.into_iter().map(|(_, root)| root).collect()
 }
 
-fn filter_user_profile_root(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
+fn filter_user_profile_root(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     let Ok(user_profile) = std::env::var("USERPROFILE") else {
         return roots;
     };
-    let user_profile_key = canonical_path_key(Path::new(&user_profile));
-    roots.retain(|root| canonical_path_key(root) != user_profile_key);
+    filter_user_profile_root_for(roots, Path::new(&user_profile))
+}
+
+/// Drops the user profile itself from the write roots. Matches with `path_identity_key`, as
+/// `expand_user_profile_root_for` does, so an authorized case-twin of the profile survives.
+fn filter_user_profile_root_for(mut roots: Vec<PathBuf>, user_profile: &Path) -> Vec<PathBuf> {
+    let user_profile_key = path_identity_key(user_profile);
+    roots.retain(|root| path_identity_key(root) != user_profile_key);
     roots
 }
 
@@ -2278,9 +2284,12 @@ mod tests {
         let twin = dunce::canonicalize(&twin).expect("canonical twin");
         assert_ne!(profile, twin, "the directory did not become case-sensitive");
 
-        // A write root on the twin must stay the twin, not become the real profile's children.
+        // A write root on the twin must stay the twin, not become the real profile's children,
+        // and the profile filter must not drop it.
+        let expanded = super::expand_user_profile_root_for(vec![twin.clone()], &profile);
+        assert_eq!(expanded, vec![twin.clone()]);
         assert_eq!(
-            super::expand_user_profile_root_for(vec![twin.clone()], &profile),
+            super::filter_user_profile_root_for(expanded, &profile),
             vec![twin]
         );
         // Two authorized twins are two roots, not one deduplicated root.

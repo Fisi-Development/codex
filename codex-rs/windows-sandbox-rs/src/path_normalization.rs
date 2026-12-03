@@ -20,13 +20,14 @@ pub fn canonical_path_key(path: &Path) -> String {
 /// setCaseSensitiveInfo`, WSL-created trees). Those would share a SID, and setup never removes an
 /// allow ACE, so a later sandbox allowed only `foo` could keep writing `Foo`.
 ///
-/// The key is the folded key when both the all-lowercase and the all-uppercase spellings resolve
-/// to this same canonical path, which is true along every case-insensitive path, so existing
-/// SID-map entries keep their keys. Otherwise a component sits in a case-sensitive directory and
-/// the key is `cs:` plus the exact canonical path. Both twins then get keys no earlier build wrote,
-/// so neither can pick up a SID a pre-upgrade run granted on the other under the folded key. A
-/// canonical path that is not valid Unicode gets a `raw:` key of its bytes; a path that does not
-/// resolve gets an `unresolved:` key of its spelling (it has no ACL to share).
+/// The key is the folded key when every directory along the canonical path reports that it looks
+/// names up case-insensitively, so existing SID-map entries keep their keys. Otherwise (a
+/// case-sensitive directory, or a flag that cannot be read) the key is `cs:` plus the exact
+/// canonical path: twins get distinct keys that no earlier build wrote, so neither can pick up a
+/// SID a pre-upgrade run granted under the folded key. The decision reads the directories' flags,
+/// not how other spellings resolve, so junctions or twins named to look like case variants cannot
+/// steer it. A canonical path that is not valid Unicode gets a `raw:` key of its bytes; a path
+/// that does not resolve gets an `unresolved:` key of its spelling (it has no ACL to share).
 pub fn path_identity_key(path: &Path) -> String {
     let Ok(canonical) = dunce::canonicalize(path) else {
         return format!("unresolved:{}", path.to_string_lossy().replace('\\', "/"));
@@ -40,16 +41,51 @@ pub fn path_identity_key(path: &Path) -> String {
             .collect();
         return format!("raw:{hex}");
     };
-    let resolves_here = |spelling: &str| {
-        spelling == text
-            || dunce::canonicalize(Path::new(spelling)).is_ok_and(|resolved| resolved == canonical)
-    };
-    let folded = text.to_ascii_lowercase();
-    if resolves_here(&folded) && resolves_here(&text.to_ascii_uppercase()) {
-        folded.replace('\\', "/")
+    let lookups_fold_case = canonical
+        .ancestors()
+        .skip(1)
+        .all(|dir| dir_is_case_sensitive(dir) == Some(false));
+    if lookups_fold_case {
+        text.replace('\\', "/").to_ascii_lowercase()
     } else {
         format!("cs:{}", text.replace('\\', "/"))
     }
+}
+
+/// `FILE_CS_FLAG_CASE_SENSITIVE_DIR` from winbase.h; windows-sys does not export it.
+const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
+
+/// Reads the per-directory case-sensitivity flag, which governs how names inside `dir` are looked
+/// up. `None` when the directory cannot be opened or the file system does not report the flag.
+fn dir_is_case_sensitive(dir: &Path) -> Option<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::FILE_CASE_SENSITIVE_INFO;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::FileCaseSensitiveInfo;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .ok()?;
+    let mut info = FILE_CASE_SENSITIVE_INFO::default();
+    // SAFETY: the handle is open for the call and `info` is a correctly sized out buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle() as _,
+            FileCaseSensitiveInfo,
+            (&mut info as *mut FILE_CASE_SENSITIVE_INFO).cast(),
+            std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    };
+    (ok != 0).then_some(info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0)
 }
 
 /// Creates `dir` and makes it case-sensitive with fsutil. `None` when this host refuses (no NTFS,
