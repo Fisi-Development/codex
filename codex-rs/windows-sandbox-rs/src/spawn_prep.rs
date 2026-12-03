@@ -23,6 +23,7 @@ use crate::path_normalization::canonicalize_path;
 use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
 use crate::sandbox_utils::ensure_codex_home_exists;
 use crate::sandbox_utils::inject_git_safe_directory;
+use crate::setup::codex_home_write_carveout;
 use crate::setup::effective_write_roots_for_permissions;
 use crate::token::LocalSid;
 use crate::token::create_readonly_token_with_cap;
@@ -305,6 +306,11 @@ pub(crate) fn apply_legacy_session_acl_rules(
 ) -> Result<()> {
     let AllowDenyPaths { allow, mut deny } =
         compute_allow_paths_for_permissions(permissions, current_dir, env_map);
+    if acl_sids.write_deny_sid.is_some() {
+        let write_roots =
+            legacy_session_capability_roots(permissions, current_dir, env_map, codex_home);
+        deny.extend(codex_home_write_carveout(&write_roots, codex_home));
+    }
     unsafe {
         for path in additional_deny_write_paths {
             // Explicit carveouts must exist before the command starts so the
