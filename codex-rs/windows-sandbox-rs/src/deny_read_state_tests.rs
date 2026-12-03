@@ -332,10 +332,18 @@ fn recovered_bookkeeping_tracks_repeated_calls_and_a_later_profile_change() -> R
             )
         }?;
         assert_eq!(applied, vec![desired.clone()]);
+        // `first` stays tracked after the switch: its deny is still on disk
+        // (revocation cannot remove deny ACEs), so dropping it from state
+        // would lose the only record of a deny Codex applied.
+        let expected = if desired == &first {
+            vec![first.clone()]
+        } else {
+            vec![second.clone(), first.clone()]
+        };
         let state = load_state(&path)?;
         assert_eq!(
             state.principals,
-            BTreeMap::from([(sid_string.to_owned(), vec![desired.clone()])])
+            BTreeMap::from([(sid_string.to_owned(), expected)])
         );
     }
     // Recovery must preserve both unknown historical denies and the current profile.
@@ -347,5 +355,137 @@ fn recovered_bookkeeping_tracks_repeated_calls_and_a_later_profile_change() -> R
             assert!(denied, "deny must remain at {}", target.display());
         }
     }
+    Ok(())
+}
+
+fn has_read_deny(path: &Path, sid: &LocalSid) -> Result<bool> {
+    unsafe {
+        let (dacl, descriptor) = crate::acl::fetch_dacl_handle(path)?;
+        let denied = crate::acl::dacl_has_read_deny_for_sid(dacl, sid.as_ptr());
+        win::LocalFree(descriptor as win::HLOCAL);
+        Ok(denied)
+    }
+}
+
+/// A stale spelling of an object a current deny covers keeps that deny.
+#[test]
+fn stale_case_alias_of_a_desired_object_keeps_its_deny() -> Result<()> {
+    let temp = TempDir::new()?;
+    fs::create_dir(sandbox_dir(temp.path()))?;
+    let sid_string = "S-1-5-21-10-20-30-41";
+    let sid = LocalSid::from_string(sid_string)?;
+    // On disk as lowercase e-acute; the earlier policy spelled it uppercase.
+    // ASCII-only folding keeps the two spellings apart.
+    let on_disk = temp.path().join("\u{e9}dir");
+    let old_spelling = temp.path().join("\u{c9}dir");
+    fs::create_dir(&on_disk)?;
+    assert_eq!(
+        dunce::canonicalize(&old_spelling)?,
+        dunce::canonicalize(&on_disk)?,
+        "case-insensitive NTFS resolves both spellings to one object"
+    );
+    for desired in [&old_spelling, &on_disk] {
+        unsafe {
+            sync_persistent_deny_read_acls(
+                temp.path(),
+                sid_string,
+                std::slice::from_ref(desired),
+                sid.as_ptr(),
+            )
+        }?;
+        assert!(
+            has_read_deny(&on_disk, &sid)?,
+            "deny must remain after syncing {}",
+            desired.display()
+        );
+    }
+    Ok(())
+}
+
+/// Two distinct objects that differ only in ASCII case are tracked separately:
+/// dropping one from policy must not drop the record of its remaining deny.
+#[test]
+fn dropping_one_case_twin_keeps_tracking_its_remaining_deny() -> Result<()> {
+    let temp = TempDir::new()?;
+    fs::create_dir(sandbox_dir(temp.path()))?;
+    let dir = temp.path().join("cs");
+    fs::create_dir(&dir)?;
+    let enabled = Command::new("fsutil")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(&dir)
+        .arg("enable")
+        .output()?
+        .status
+        .success();
+    if !enabled {
+        eprintln!(
+            "skipping: fsutil could not mark {} case-sensitive",
+            dir.display()
+        );
+        return Ok(());
+    }
+    let lower = dir.join("foo");
+    let upper = dir.join("FOO");
+    fs::create_dir(&lower)?;
+    fs::create_dir(&upper)?;
+    let sid_string = "S-1-5-21-10-20-30-42";
+    let sid = LocalSid::from_string(sid_string)?;
+    // Seed both denies and their bookkeeping directly; the planner's own
+    // folded dedup is a separate change.
+    for twin in [&lower, &upper] {
+        unsafe { crate::acl::add_deny_read_ace(twin, sid.as_ptr()) }?;
+    }
+    let state_path = sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE);
+    store_state(
+        &state_path,
+        &PersistentDenyReadAclState {
+            principals: BTreeMap::from([(
+                sid_string.to_owned(),
+                vec![lower.clone(), upper.clone()],
+            )]),
+        },
+    )?;
+
+    unsafe {
+        sync_persistent_deny_read_acls(
+            temp.path(),
+            sid_string,
+            std::slice::from_ref(&lower),
+            sid.as_ptr(),
+        )
+    }?;
+    assert!(
+        has_read_deny(&upper, &sid)?,
+        "precondition: the twin's deny remains"
+    );
+    let state = load_state(&state_path)?;
+    assert_eq!(state.principals[sid_string], vec![lower, upper]);
+    Ok(())
+}
+
+/// An entry whose object no longer exists has no deny left to track.
+#[test]
+fn an_entry_whose_object_is_gone_leaves_the_state() -> Result<()> {
+    let temp = TempDir::new()?;
+    fs::create_dir(sandbox_dir(temp.path()))?;
+    let sid_string = "S-1-5-21-10-20-30-44";
+    let sid = LocalSid::from_string(sid_string)?;
+    let gone = temp.path().join("gone");
+    let kept = temp.path().join("kept");
+    for desired in [&gone, &kept] {
+        unsafe {
+            sync_persistent_deny_read_acls(
+                temp.path(),
+                sid_string,
+                std::slice::from_ref(desired),
+                sid.as_ptr(),
+            )
+        }?;
+        if desired == &gone {
+            fs::remove_dir(&gone)?;
+        }
+    }
+    let state = load_state(&sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE))?;
+    assert_eq!(state.principals[sid_string], vec![kept]);
     Ok(())
 }
