@@ -1,5 +1,6 @@
 use crate::path_normalization::canonical_path_key;
 use crate::path_normalization::canonicalize_path;
+use crate::winutil::to_wide;
 use anyhow::Context;
 use anyhow::Result;
 use rand::RngCore;
@@ -9,8 +10,22 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
+use std::fs::File;
+use std::io;
+use std::io::Write;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
+use windows_sys::Win32::Storage::FileSystem::LockFileEx;
+use windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING;
+use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
+use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+use windows_sys::Win32::System::IO::OVERLAPPED;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CapSids {
@@ -36,6 +51,8 @@ pub struct CapSids {
     /// `workspace_write_deny_cap_sid_for_cwd`.
     #[serde(default)]
     pub write_deny_by_cwd: HashMap<String, String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 pub fn cap_sid_file(codex_home: &Path) -> PathBuf {
@@ -51,73 +68,185 @@ fn make_random_cap_sid_string() -> String {
     format!("S-1-5-21-{a}-{b}-{c}-{d}")
 }
 
-fn persist_caps(path: &Path, caps: &CapSids) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("create cap sid dir {}", dir.display()))?;
+fn lock_caps(codex_home: &Path) -> Result<File> {
+    fs::create_dir_all(codex_home)
+        .with_context(|| format!("create cap sid dir {}", codex_home.display()))?;
+    let path = codex_home.join("cap_sid.lock");
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open cap sid lock {}", path.display()))?;
+    let mut overlapped = OVERLAPPED::default();
+    // SAFETY: The file is opened for synchronous I/O and stays open until the caller
+    // drops it. The zeroed OVERLAPPED supplies byte offset zero for this blocking lock.
+    let locked = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK,
+            /*dwreserved*/ 0,
+            /*nnumberofbytestolocklow*/ 1,
+            /*nnumberofbytestolockhigh*/ 0,
+            &mut overlapped,
+        )
+    };
+    if locked == 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("lock cap sid file {}", path.display()));
     }
-    let json = serde_json::to_string(caps)?;
-    fs::write(path, json).with_context(|| format!("write cap sid file {}", path.display()))?;
+    Ok(file)
+}
+
+fn retry_registry_io<T>(
+    mut operation: impl FnMut() -> io::Result<T>,
+    should_retry: impl Fn(&io::Error) -> bool,
+) -> io::Result<T> {
+    for _ in 0..20 {
+        match operation() {
+            Err(err) if should_retry(&err) => thread::sleep(Duration::from_millis(25)),
+            result => return result,
+        }
+    }
+    operation()
+}
+
+/// With `cap_sid.lock` held, flush a new file and atomically replace `cap_sid`.
+fn persist_caps(codex_home: &Path, caps: &CapSids) -> Result<()> {
+    // Use a verbatim absolute directory for MoveFileExW so long paths work too.
+    let dir = fs::canonicalize(codex_home)
+        .with_context(|| format!("canonicalize cap sid dir {}", codex_home.display()))?;
+    let path = cap_sid_file(&dir);
+    let json = serde_json::to_vec(caps)?;
+    let prefix = format!("cap_sid.tmp-{}-", std::process::id());
+    let mut temp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .make_in(&dir, |path| {
+            File::options().write(true).create_new(true).open(path)
+        })
+        .with_context(|| format!("create cap sid temp file in {}", dir.display()))?;
+    temp.as_file_mut()
+        .write_all(&json)
+        .with_context(|| format!("write cap sid temp file {}", temp.path().display()))?;
+    temp.as_file()
+        .sync_all()
+        .with_context(|| format!("flush cap sid temp file {}", temp.path().display()))?;
+    let temp = temp.into_temp_path();
+    let source = to_wide(temp.as_os_str());
+    let destination = to_wide(path.as_os_str());
+    retry_registry_io(
+        || {
+            // SAFETY: Both buffers are NUL-terminated paths and live through the call.
+            if unsafe {
+                MoveFileExW(
+                    source.as_ptr(),
+                    destination.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        },
+        |err| {
+            matches!(
+                err.raw_os_error().map(|code| code as u32),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+            )
+        },
+    )
+    .with_context(|| format!("replace cap sid file {}", path.display()))?;
     Ok(())
 }
 
 pub fn load_or_create_cap_sids(codex_home: &Path) -> Result<CapSids> {
+    let _lock = lock_caps(codex_home)?;
+    load_or_create_cap_sids_locked(codex_home)
+}
+
+fn legacy_workspace_sid(bytes: &[u8]) -> Option<&str> {
+    let sid = std::str::from_utf8(bytes).ok()?.trim();
+    let mut parts = sid.strip_prefix("S-1-5-21-")?.split('-');
+    let valid = parts.clone().count() == 4
+        && parts.all(|part| {
+            part.bytes().all(|byte| byte.is_ascii_digit()) && part.parse::<u32>().is_ok()
+        });
+    valid.then_some(sid)
+}
+
+fn back_up_corrupt_caps(codex_home: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut backup = retry_registry_io(
+        || {
+            let millis = chrono::Utc::now().timestamp_millis();
+            File::create_new(codex_home.join(format!("cap_sid.corrupt-{millis}")))
+        },
+        |err| err.kind() == io::ErrorKind::AlreadyExists,
+    )?;
+    backup.write_all(bytes)?;
+    backup.sync_all()
+}
+
+fn load_or_create_cap_sids_locked(codex_home: &Path) -> Result<CapSids> {
     let path = cap_sid_file(codex_home);
-    if path.exists() {
-        let txt = fs::read_to_string(&path)
-            .with_context(|| format!("read cap sid file {}", path.display()))?;
-        let t = txt.trim();
-        if t.starts_with('{') && t.ends_with('}') {
-            if let Ok(obj) = serde_json::from_str::<CapSids>(t) {
-                return Ok(obj);
+    let workspace = match retry_registry_io(
+        || fs::read(&path),
+        |err| err.kind() != io::ErrorKind::NotFound,
+    ) {
+        Ok(bytes) => {
+            if let Ok(caps) = serde_json::from_slice(&bytes) {
+                return Ok(caps);
             }
-        } else if !t.is_empty() {
-            let caps = CapSids {
-                workspace: t.to_string(),
-                readonly: make_random_cap_sid_string(),
-                workspace_by_cwd: HashMap::new(),
-                writable_root_by_path: HashMap::new(),
-                write_deny_by_cwd: HashMap::new(),
-            };
-            persist_caps(&path, &caps)?;
-            return Ok(caps);
+            if let Some(sid) = legacy_workspace_sid(&bytes) {
+                sid.to_owned()
+            } else {
+                back_up_corrupt_caps(codex_home, &bytes)
+                    .with_context(|| format!("back up corrupt cap sid file {}", path.display()))?;
+                make_random_cap_sid_string()
+            }
         }
-    }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => make_random_cap_sid_string(),
+        Err(err) => {
+            return Err(err).with_context(|| format!("read cap sid file {}", path.display()));
+        }
+    };
     let caps = CapSids {
-        workspace: make_random_cap_sid_string(),
+        workspace,
         readonly: make_random_cap_sid_string(),
         workspace_by_cwd: HashMap::new(),
         writable_root_by_path: HashMap::new(),
         write_deny_by_cwd: HashMap::new(),
+        extra: serde_json::Map::new(),
     };
-    persist_caps(&path, &caps)?;
+    persist_caps(codex_home, &caps)?;
     Ok(caps)
 }
 
 /// Returns the workspace-specific capability SID for `cwd`, creating and persisting it if missing.
 pub fn workspace_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String> {
-    let path = cap_sid_file(codex_home);
-    let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = canonical_path_key(cwd);
-    if let Some(sid) = caps.workspace_by_cwd.get(&key) {
-        return Ok(sid.clone());
-    }
-    let sid = make_random_cap_sid_string();
-    caps.workspace_by_cwd.insert(key, sid.clone());
-    persist_caps(&path, &caps)?;
-    Ok(sid)
+    cap_sid_for_path(codex_home, cwd, |caps| &mut caps.workspace_by_cwd)
 }
 
 /// Returns the capability SID for an additional writable root, creating and persisting it if missing.
 pub fn writable_root_cap_sid_for_path(codex_home: &Path, root: &Path) -> Result<String> {
-    let path = cap_sid_file(codex_home);
-    let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = canonical_path_key(root);
-    if let Some(sid) = caps.writable_root_by_path.get(&key) {
+    cap_sid_for_path(codex_home, root, |caps| &mut caps.writable_root_by_path)
+}
+
+fn cap_sid_for_path(
+    codex_home: &Path,
+    path: &Path,
+    select_map: impl FnOnce(&mut CapSids) -> &mut HashMap<String, String>,
+) -> Result<String> {
+    let key = canonical_path_key(path);
+    let _lock = lock_caps(codex_home)?;
+    let mut caps = load_or_create_cap_sids_locked(codex_home)?;
+    let map = select_map(&mut caps);
+    if let Some(sid) = map.get(&key) {
         return Ok(sid.clone());
     }
     let sid = make_random_cap_sid_string();
-    caps.writable_root_by_path.insert(key, sid.clone());
-    persist_caps(&path, &caps)?;
+    map.insert(key, sid.clone());
+    persist_caps(codex_home, &caps)?;
     Ok(sid)
 }
 
@@ -167,16 +296,7 @@ pub fn workspace_write_cap_sids_for_roots<P: AsRef<Path>>(
 /// (`workspace_write_token_cap_sids`), and tokens are write-restricted, so one deny ACE naming it
 /// denies writes for any of the run's roots. No allow ACE names it, so carrying it grants nothing.
 pub fn workspace_write_deny_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String> {
-    let path = cap_sid_file(codex_home);
-    let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = canonical_path_key(cwd);
-    if let Some(sid) = caps.write_deny_by_cwd.get(&key) {
-        return Ok(sid.clone());
-    }
-    let sid = make_random_cap_sid_string();
-    caps.write_deny_by_cwd.insert(key, sid.clone());
-    persist_caps(&path, &caps)?;
-    Ok(sid)
+    cap_sid_for_path(codex_home, cwd, |caps| &mut caps.write_deny_by_cwd)
 }
 
 /// Returns the capability SIDs a workspace-write token for `cwd` carries: `root_sids` without
@@ -212,6 +332,7 @@ pub fn workspace_write_root_specificity(root: &Path) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::cap_sid_file;
     use super::load_or_create_cap_sids;
     use super::workspace_cap_sid_for_cwd;
     use super::workspace_write_cap_sid_for_root;
@@ -220,7 +341,37 @@ mod tests {
     use super::workspace_write_token_cap_sids;
     use super::writable_root_cap_sid_for_path;
     use pretty_assertions::assert_eq;
+    use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn empty_and_invalid_registries_are_backed_up_before_replacement() {
+        for bytes in [b"".as_slice(), b"  invalid SID\r\n".as_slice()] {
+            let codex_home = tempfile::tempdir().expect("tempdir");
+            let path = cap_sid_file(codex_home.path());
+            fs::write(&path, bytes).expect("seed invalid cap sid file");
+
+            let caps = load_or_create_cap_sids(codex_home.path()).expect("recover cap sids");
+
+            let backups: Vec<_> = fs::read_dir(codex_home.path())
+                .expect("list codex home")
+                .map(|entry| entry.expect("read entry"))
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("cap_sid.corrupt-")
+                })
+                .collect();
+            assert_eq!(backups.len(), 1);
+            assert_eq!(fs::read(backups[0].path()).expect("read backup"), bytes);
+            let recovered: super::CapSids =
+                serde_json::from_slice(&fs::read(path).expect("read registry"))
+                    .expect("valid JSON");
+            assert_eq!(recovered.workspace, caps.workspace);
+            assert_eq!(recovered.readonly, caps.readonly);
+        }
+    }
 
     #[test]
     fn equivalent_cwd_spellings_share_workspace_sid_key() {
