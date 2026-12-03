@@ -189,10 +189,28 @@ fn back_up_corrupt_caps(codex_home: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn load_or_create_cap_sids_locked(codex_home: &Path) -> Result<CapSids> {
     let path = cap_sid_file(codex_home);
-    let workspace = match retry_registry_io(
-        || fs::read(&path),
-        |err| err.kind() != io::ErrorKind::NotFound,
-    ) {
+    let read = || {
+        retry_registry_io(
+            || fs::read(&path),
+            |err| err.kind() != io::ErrorKind::NotFound,
+        )
+    };
+    let mut result = read();
+    // A binary without this lock may be mid-write (it truncates in place), so give
+    // unparseable content a short while to settle before treating it as corrupt.
+    for _ in 0..20 {
+        match &result {
+            Ok(bytes)
+                if serde_json::from_slice::<CapSids>(bytes).is_err()
+                    && legacy_workspace_sid(bytes).is_none() =>
+            {
+                thread::sleep(Duration::from_millis(25));
+                result = read();
+            }
+            _ => break,
+        }
+    }
+    let workspace = match result {
         Ok(bytes) => {
             if let Ok(caps) = serde_json::from_slice(&bytes) {
                 return Ok(caps);
@@ -449,7 +467,7 @@ mod tests {
             workspace_write_cap_sids_for_roots(&codex_home, &profile, &split).expect("split sids");
         // A new top-level entry in the profile must not change the retained children's SIDs:
         // a fresh SID means a fresh grant walk of every child.
-        let wider = vec![child_file.clone(), other_dir.clone(), child_dir.clone()];
+        let wider = vec![child_file, other_dir, child_dir.clone()];
         let wider_sids =
             workspace_write_cap_sids_for_roots(&codex_home, &profile, &wider).expect("wider sids");
 
@@ -514,6 +532,7 @@ mod tests {
 
         const WRITERS: usize = 8;
         const ROUNDS: usize = 25;
+        #[allow(clippy::needless_collect)] // spawn every writer before joining any
         let handles: Vec<_> = (0..WRITERS)
             .map(|writer| {
                 let codex_home = codex_home.clone();
@@ -523,10 +542,10 @@ mod tests {
                     for round in 0..ROUNDS {
                         let cwd = root.join(format!("cwd-{writer}-{round}"));
                         let extra = root.join(format!("extra-{writer}-{round}"));
-                        let cwd_sid = workspace_cap_sid_for_cwd(&codex_home, &cwd)
-                            .expect("workspace sid");
-                        let root_sid = writable_root_cap_sid_for_path(&codex_home, &extra)
-                            .expect("root sid");
+                        let cwd_sid =
+                            workspace_cap_sid_for_cwd(&codex_home, &cwd).expect("workspace sid");
+                        let root_sid =
+                            writable_root_cap_sid_for_path(&codex_home, &extra).expect("root sid");
                         got.push((cwd, cwd_sid, extra, root_sid));
                     }
                     got
@@ -539,13 +558,18 @@ mod tests {
             .collect();
 
         let after = load_or_create_cap_sids(&codex_home).expect("final caps");
-        assert_eq!(after.workspace, base.workspace, "base workspace SID changed");
+        assert_eq!(
+            after.workspace, base.workspace,
+            "base workspace SID changed"
+        );
         assert_eq!(after.readonly, base.readonly, "base readonly SID changed");
         let lost = got
             .iter()
             .filter(|(cwd, cwd_sid, extra, root_sid)| {
                 workspace_cap_sid_for_cwd(&codex_home, cwd).ok().as_ref() != Some(cwd_sid)
-                    || writable_root_cap_sid_for_path(&codex_home, extra).ok().as_ref()
+                    || writable_root_cap_sid_for_path(&codex_home, extra)
+                        .ok()
+                        .as_ref()
                         != Some(root_sid)
             })
             .count();
