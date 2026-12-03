@@ -135,7 +135,6 @@ fn sync_rejects_linked_state_before_changing_acls() -> Result<()> {
     unsafe { crate::acl::add_deny_read_ace(&previous, sid.as_ptr()) }?;
     let valid = serde_json::to_vec(&PersistentDenyReadAclState {
         principals: BTreeMap::from([(sid_string.to_owned(), vec![previous.clone()])]),
-        ..Default::default()
     })?;
     for contents in [b"not json: keep me".as_slice(), valid.as_slice()] {
         fs::write(&victim, contents)?;
@@ -180,7 +179,6 @@ fn store_keeps_file_identity_permissions_and_legacy_writer_compatibility() -> Re
     let path = temp.path().join(DENY_READ_ACL_STATE_FILE);
     let state = PersistentDenyReadAclState {
         principals: BTreeMap::from([("kept".to_owned(), vec![PathBuf::from("secret")])]),
-        ..Default::default()
     };
     fs::write(
         &path,
@@ -347,7 +345,7 @@ fn recovered_bookkeeping_tracks_repeated_calls_and_a_later_profile_change() -> R
         } else {
             BTreeMap::from([(sid_string.to_owned(), vec![first.clone()])])
         };
-        assert_eq!(state.retained, retained);
+        assert_eq!(load_retained(temp.path())?.principals, retained);
     }
     // Recovery must preserve both unknown historical denies and the current profile.
     for target in [&historical, &second] {
@@ -359,6 +357,10 @@ fn recovered_bookkeeping_tracks_repeated_calls_and_a_later_profile_change() -> R
         }
     }
     Ok(())
+}
+
+fn load_retained(codex_home: &Path) -> Result<RetainedDenyReadAcls> {
+    load_json(&sandbox_dir(codex_home).join(DENY_READ_ACL_RETAINED_FILE))
 }
 
 fn has_read_deny(path: &Path, sid: &LocalSid) -> Result<bool> {
@@ -404,7 +406,7 @@ fn stale_case_alias_of_a_desired_object_keeps_its_deny() -> Result<()> {
     }
     let state = load_state(&sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE))?;
     assert!(
-        state.retained[sid_string].contains(&old_spelling),
+        load_retained(temp.path())?.principals[sid_string].contains(&old_spelling),
         "the old spelling's record is retained, not silently dropped"
     );
     Ok(())
@@ -451,7 +453,6 @@ fn dropping_one_case_twin_keeps_tracking_its_remaining_deny() -> Result<()> {
                 sid_string.to_owned(),
                 vec![lower.clone(), upper.clone()],
             )]),
-            ..Default::default()
         },
     )?;
 
@@ -469,7 +470,10 @@ fn dropping_one_case_twin_keeps_tracking_its_remaining_deny() -> Result<()> {
     );
     let state = load_state(&state_path)?;
     assert_eq!(state.principals[sid_string], vec![lower]);
-    assert_eq!(state.retained[sid_string], vec![upper]);
+    assert_eq!(
+        load_retained(temp.path())?.principals[sid_string],
+        vec![upper]
+    );
     Ok(())
 }
 
@@ -497,7 +501,10 @@ fn an_entry_whose_object_is_gone_leaves_the_state() -> Result<()> {
     }
     let state = load_state(&sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE))?;
     assert_eq!(state.principals[sid_string], vec![kept]);
-    assert!(state.retained.is_empty(), "a gone object leaves no record");
+    assert!(
+        load_retained(temp.path())?.principals.is_empty(),
+        "a gone object leaves no record"
+    );
     Ok(())
 }
 
@@ -538,6 +545,47 @@ fn an_allow_restored_on_a_retained_path_survives_later_syncs() -> Result<()> {
     assert!(
         write_allowed()?,
         "a later sync must not revoke a retained path"
+    );
+    Ok(())
+}
+
+/// An older binary rewrites the state file from `principals` alone; the
+/// retained record lives in its own file so that rewrite cannot erase it.
+#[test]
+fn a_legacy_state_rewrite_keeps_the_retained_record() -> Result<()> {
+    let temp = TempDir::new()?;
+    fs::create_dir(sandbox_dir(temp.path()))?;
+    let sid_string = "S-1-5-21-10-20-30-47";
+    let sid = LocalSid::from_string(sid_string)?;
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    for desired in [&first, &second] {
+        unsafe {
+            sync_persistent_deny_read_acls(
+                temp.path(),
+                sid_string,
+                std::slice::from_ref(desired),
+                sid.as_ptr(),
+            )
+        }?;
+    }
+    // What a legacy writer saves: only the applied paths it knows about.
+    let state_path = sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE);
+    fs::write(
+        &state_path,
+        serde_json::to_vec(&serde_json::json!({ "principals": { sid_string: [&second] } }))?,
+    )?;
+    unsafe {
+        sync_persistent_deny_read_acls(
+            temp.path(),
+            sid_string,
+            std::slice::from_ref(&second),
+            sid.as_ptr(),
+        )
+    }?;
+    assert_eq!(
+        load_retained(temp.path())?.principals[sid_string],
+        vec![first]
     );
     Ok(())
 }

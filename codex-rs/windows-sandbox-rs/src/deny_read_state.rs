@@ -9,6 +9,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use serde::Deserialize;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -27,17 +28,23 @@ use windows_sys::Win32::Storage::FileSystem as winfs;
 
 const DENY_READ_ACL_STATE_FILE: &str = "deny_read_acl_state.json";
 
+const DENY_READ_ACL_RETAINED_FILE: &str = "deny_read_acl_retained.json";
+
+/// The paths the latest sync applied for each SID; the next sync revokes the
+/// ones it no longer applies.
 #[derive(Default, Deserialize, Serialize)]
 struct PersistentDenyReadAclState {
-    /// The paths the latest sync applied for each SID; the next sync revokes
-    /// the ones it no longer applies.
     principals: BTreeMap<String, Vec<PathBuf>>,
-    /// Earlier paths whose deny is still on disk, because `revoke_ace`
-    /// (REVOKE_ACCESS) never removes deny ACEs. Kept only as a record for
-    /// cleanup; never revoked again, since each revocation also strips the
-    /// SID's allow ACEs. Older binaries ignore this field.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    retained: BTreeMap<String, Vec<PathBuf>>,
+}
+
+/// Earlier paths whose deny was still on disk when they left the applied set,
+/// because `revoke_ace` (REVOKE_ACCESS) never removes deny ACEs. A record for
+/// cleanup only: never revoked again, since each revocation also strips the
+/// SID's allow ACEs. Kept in its own file so older binaries, which rewrite the
+/// state file from `principals` alone, cannot erase it.
+#[derive(Default, Deserialize, Serialize)]
+struct RetainedDenyReadAcls {
+    principals: BTreeMap<String, Vec<PathBuf>>,
 }
 
 /// Reconciles the persistent deny-read ACEs owned by one sandbox principal.
@@ -60,8 +67,16 @@ pub unsafe fn sync_persistent_deny_read_acls(
     psid: *mut c_void,
 ) -> Result<Vec<PathBuf>> {
     let state_path = sandbox_dir(codex_home).join(DENY_READ_ACL_STATE_FILE);
+    let retained_path = sandbox_dir(codex_home).join(DENY_READ_ACL_RETAINED_FILE);
     let mut state = load_state(&state_path)?;
     let previous_paths = state
+        .principals
+        .get(principal_sid)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut retained = load_json::<RetainedDenyReadAcls>(&retained_path)?;
+    let previous_retained = retained
         .principals
         .get(principal_sid)
         .cloned()
@@ -73,11 +88,6 @@ pub unsafe fn sync_persistent_deny_read_acls(
         .map(|path| lexical_path_key(path))
         .collect::<HashSet<_>>();
 
-    let previous_retained = state
-        .retained
-        .get(principal_sid)
-        .cloned()
-        .unwrap_or_default();
     for path in &previous_paths {
         if !desired_keys.contains(&lexical_path_key(path)) {
             let _ = revoke_ace(path, psid);
@@ -91,8 +101,15 @@ pub unsafe fn sync_persistent_deny_read_acls(
         .iter()
         .map(|path| exact_path_key(path))
         .collect::<HashSet<_>>();
+    // Existing records are carried as they are; only paths entering the
+    // record are checked, so no sync keeps probing retired paths.
     let mut retained_paths = Vec::new();
-    for path in previous_retained.into_iter().chain(previous_paths) {
+    for path in previous_retained {
+        if seen.insert(exact_path_key(&path)) {
+            retained_paths.push(path);
+        }
+    }
+    for path in previous_paths {
         if seen.insert(exact_path_key(&path)) && unsafe { deny_may_remain(&path, psid) } {
             retained_paths.push(path);
         }
@@ -106,12 +123,15 @@ pub unsafe fn sync_persistent_deny_read_acls(
             .insert(principal_sid.to_string(), applied_paths.clone());
     }
     if retained_paths.is_empty() {
-        state.retained.remove(principal_sid);
+        retained.principals.remove(principal_sid);
     } else {
-        state
-            .retained
+        retained
+            .principals
             .insert(principal_sid.to_string(), retained_paths);
     }
+    // Save the record first, so a path leaving the applied set is never in
+    // neither file.
+    store_json(&retained_path, &retained)?;
     store_state(&state_path, &state)?;
 
     Ok(applied_paths)
@@ -150,6 +170,14 @@ fn path_may_exist(path: &Path) -> bool {
 }
 
 fn load_state(path: &Path) -> Result<PersistentDenyReadAclState> {
+    load_json(path)
+}
+
+fn store_state(path: &Path, state: &PersistentDenyReadAclState) -> Result<()> {
+    store_json(path, state)
+}
+
+fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let stable = Instant::now() >= deadline;
@@ -175,14 +203,14 @@ fn load_state(path: &Path) -> Result<PersistentDenyReadAclState> {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(state) => return Ok(state),
                 Err(_) if !stable => std::thread::sleep(Duration::from_millis(25)),
-                Err(_) => return Ok(PersistentDenyReadAclState::default()),
+                Err(_) => return Ok(T::default()),
             },
             Err(err)
                 if err
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
             {
-                return Ok(PersistentDenyReadAclState::default());
+                return Ok(T::default());
             }
             Err(err) => {
                 return Err(err)
@@ -192,7 +220,7 @@ fn load_state(path: &Path) -> Result<PersistentDenyReadAclState> {
     }
 }
 
-fn store_state(path: &Path, state: &PersistentDenyReadAclState) -> Result<()> {
+fn store_json<T: Serialize>(path: &Path, state: &T) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(state).context("serialize deny-read ACL state")?;
     (|| -> Result<()> {
         // Recovery makes malformed files writable. Never follow the state leaf
