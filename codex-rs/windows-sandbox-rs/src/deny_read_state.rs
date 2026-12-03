@@ -77,15 +77,15 @@ pub unsafe fn sync_persistent_deny_read_acls(
         .cloned()
         .unwrap_or_default();
 
-    let mut retained = load_json::<RetainedDenyReadAcls>(&retained_path)?;
+    let mut retained = load_retained_record(&retained_path)?;
     let previous_retained = retained
         .principals
         .get(principal_sid)
         .cloned()
         .unwrap_or_default();
 
-    let mut retained_file = open_store_initialized::<RetainedDenyReadAcls>(&retained_path)?;
-    let mut state_file = open_store_initialized::<PersistentDenyReadAclState>(&state_path)?;
+    let mut retained_file = open_store(&retained_path)?;
+    let mut state_file = open_store(&state_path)?;
 
     let applied_paths = unsafe { apply_deny_read_acls(desired_paths, psid) }?;
     let desired_keys = applied_paths
@@ -142,6 +142,10 @@ pub unsafe fn sync_persistent_deny_read_acls(
         .collect::<Vec<_>>();
     set_principal_paths(&mut retained.principals, principal_sid, interim_paths);
     write_store(&mut retained_file, &retained_path, &retained)?;
+    #[cfg(test)]
+    if tests::FAIL_STATE_WRITE.with(std::cell::Cell::get) {
+        anyhow::bail!("injected state write failure");
+    }
     write_store(&mut state_file, &state_path, &state)?;
     if !reactivated.is_empty() {
         set_principal_paths(&mut retained.principals, principal_sid, retained_paths);
@@ -204,7 +208,18 @@ fn store_state(path: &Path, state: &PersistentDenyReadAclState) -> Result<()> {
     store_json(path, state)
 }
 
+/// Loads the retained record. Only this code writes that file, so an empty
+/// file is one a launch created and never wrote (it failed first), not a
+/// legacy writer mid-save: read it as empty without waiting.
+fn load_retained_record(path: &Path) -> Result<RetainedDenyReadAcls> {
+    load_json_with(path, true)
+}
+
 fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    load_json_with(path, false)
+}
+
+fn load_json_with<T: DeserializeOwned + Default>(path: &Path, empty_is_default: bool) -> Result<T> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let stable = Instant::now() >= deadline;
@@ -227,6 +242,7 @@ fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
             Ok(bytes)
         })();
         match bytes {
+            Ok(bytes) if empty_is_default && bytes.is_empty() => return Ok(T::default()),
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(state) => return Ok(state),
                 Err(_) if !stable => std::thread::sleep(Duration::from_millis(25)),
@@ -285,22 +301,6 @@ fn open_store(path: &Path) -> Result<File> {
         Ok(file)
     })()
     .with_context(|| format!("write deny-read ACL state {}", path.display()))
-}
-
-/// Like `open_store`, but a file it had to create gets an empty document at
-/// once, so a launch that fails before saving leaves no zero-byte file for
-/// the next load to wait out as malformed.
-fn open_store_initialized<T: Serialize + Default>(path: &Path) -> Result<File> {
-    let mut file = open_store(path)?;
-    let empty = file
-        .metadata()
-        .with_context(|| format!("read deny-read ACL state {}", path.display()))?
-        .len()
-        == 0;
-    if empty {
-        write_store(&mut file, path, &T::default())?;
-    }
-    Ok(file)
 }
 
 fn write_store<T: Serialize>(file: &mut File, path: &Path, state: &T) -> Result<()> {

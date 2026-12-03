@@ -10,6 +10,11 @@ use std::os::windows::ffi::OsStringExt;
 use std::process::Command;
 use tempfile::TempDir;
 
+thread_local! {
+    /// Makes the next state write in this thread fail after the record write.
+    pub(super) static FAIL_STATE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[test]
 fn load_propagates_io_errors_and_preserves_missing_file_behavior() -> Result<()> {
     let temp = TempDir::new()?;
@@ -589,8 +594,8 @@ fn a_legacy_state_rewrite_keeps_the_retained_record() -> Result<()> {
     Ok(())
 }
 
-/// A retained path applied again stays recorded until the state file lists
-/// it: a failed sync leaves it in the record, and a later sync moves it.
+/// A retained path applied again leaves the record only after the state file
+/// lists it, so a failed state write leaves its deny recorded somewhere.
 #[test]
 fn a_failed_state_save_keeps_a_reactivated_record() -> Result<()> {
     let temp = TempDir::new()?;
@@ -616,14 +621,12 @@ fn a_failed_state_save_keeps_a_reactivated_record() -> Result<()> {
         vec![first.clone()]
     );
 
-    // A delete-access holder makes the state file unwritable.
+    // Fail the state write after the record write has run.
     let state_path = sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE);
-    let holder = OpenOptions::new()
-        .access_mode(winfs::DELETE)
-        .share_mode(winfs::FILE_SHARE_READ | winfs::FILE_SHARE_WRITE | winfs::FILE_SHARE_DELETE)
-        .open(&state_path)?;
-    sync(&first).expect_err("the state save must fail while held");
-    drop(holder);
+    FAIL_STATE_WRITE.with(|fail| fail.set(true));
+    let result = sync(&first);
+    FAIL_STATE_WRITE.with(|fail| fail.set(false));
+    result.expect_err("the injected state write failure must propagate");
     assert_eq!(
         load_state(&state_path)?.principals[sid_string],
         vec![second.clone()]
@@ -678,5 +681,19 @@ fn an_unwritable_record_fails_before_changing_acls() -> Result<()> {
     assert!(!has_read_deny(&second, &sid)?, "no deny was applied");
     let state = load_state(&sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE))?;
     assert_eq!(state.principals[sid_string], vec![first]);
+    Ok(())
+}
+
+/// A zero-byte record (a launch created it, then failed before writing) loads
+/// as empty at once instead of waiting out malformed-file recovery.
+#[test]
+fn an_empty_record_file_loads_as_empty_without_waiting() -> Result<()> {
+    let temp = TempDir::new()?;
+    fs::create_dir(sandbox_dir(temp.path()))?;
+    let retained_path = sandbox_dir(temp.path()).join(DENY_READ_ACL_RETAINED_FILE);
+    fs::write(&retained_path, b"")?;
+    let started = Instant::now();
+    assert!(load_retained_record(&retained_path)?.principals.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(1));
     Ok(())
 }
