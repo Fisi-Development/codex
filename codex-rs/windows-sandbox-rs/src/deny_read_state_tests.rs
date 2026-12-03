@@ -135,6 +135,7 @@ fn sync_rejects_linked_state_before_changing_acls() -> Result<()> {
     unsafe { crate::acl::add_deny_read_ace(&previous, sid.as_ptr()) }?;
     let valid = serde_json::to_vec(&PersistentDenyReadAclState {
         principals: BTreeMap::from([(sid_string.to_owned(), vec![previous.clone()])]),
+        ..Default::default()
     })?;
     for contents in [b"not json: keep me".as_slice(), valid.as_slice()] {
         fs::write(&victim, contents)?;
@@ -179,6 +180,7 @@ fn store_keeps_file_identity_permissions_and_legacy_writer_compatibility() -> Re
     let path = temp.path().join(DENY_READ_ACL_STATE_FILE);
     let state = PersistentDenyReadAclState {
         principals: BTreeMap::from([("kept".to_owned(), vec![PathBuf::from("secret")])]),
+        ..Default::default()
     };
     fs::write(
         &path,
@@ -332,19 +334,20 @@ fn recovered_bookkeeping_tracks_repeated_calls_and_a_later_profile_change() -> R
             )
         }?;
         assert_eq!(applied, vec![desired.clone()]);
-        // `first` stays tracked after the switch: its deny is still on disk
-        // (revocation cannot remove deny ACEs), so dropping it from state
-        // would lose the only record of a deny Codex applied.
-        let expected = if desired == &first {
-            vec![first.clone()]
-        } else {
-            vec![second.clone(), first.clone()]
-        };
         let state = load_state(&path)?;
         assert_eq!(
             state.principals,
-            BTreeMap::from([(sid_string.to_owned(), expected)])
+            BTreeMap::from([(sid_string.to_owned(), vec![desired.clone()])])
         );
+        // After the switch `first` is retained: its deny is still on disk
+        // (revocation cannot remove deny ACEs), so dropping its record would
+        // lose the only trace of a deny Codex applied.
+        let retained = if desired == &first {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([(sid_string.to_owned(), vec![first.clone()])])
+        };
+        assert_eq!(state.retained, retained);
     }
     // Recovery must preserve both unknown historical denies and the current profile.
     for target in [&historical, &second] {
@@ -399,6 +402,11 @@ fn stale_case_alias_of_a_desired_object_keeps_its_deny() -> Result<()> {
             desired.display()
         );
     }
+    let state = load_state(&sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE))?;
+    assert!(
+        state.retained[sid_string].contains(&old_spelling),
+        "the old spelling's record is retained, not silently dropped"
+    );
     Ok(())
 }
 
@@ -443,6 +451,7 @@ fn dropping_one_case_twin_keeps_tracking_its_remaining_deny() -> Result<()> {
                 sid_string.to_owned(),
                 vec![lower.clone(), upper.clone()],
             )]),
+            ..Default::default()
         },
     )?;
 
@@ -459,7 +468,8 @@ fn dropping_one_case_twin_keeps_tracking_its_remaining_deny() -> Result<()> {
         "precondition: the twin's deny remains"
     );
     let state = load_state(&state_path)?;
-    assert_eq!(state.principals[sid_string], vec![lower, upper]);
+    assert_eq!(state.principals[sid_string], vec![lower]);
+    assert_eq!(state.retained[sid_string], vec![upper]);
     Ok(())
 }
 
@@ -487,5 +497,47 @@ fn an_entry_whose_object_is_gone_leaves_the_state() -> Result<()> {
     }
     let state = load_state(&sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE))?;
     assert_eq!(state.principals[sid_string], vec![kept]);
+    assert!(state.retained.is_empty(), "a gone object leaves no record");
+    Ok(())
+}
+
+/// A retained record is never revoked again: each revocation also strips the
+/// SID's allow ACEs, so a grant restored after the switch must survive.
+#[test]
+fn an_allow_restored_on_a_retained_path_survives_later_syncs() -> Result<()> {
+    let temp = TempDir::new()?;
+    fs::create_dir(sandbox_dir(temp.path()))?;
+    let sid_string = "S-1-5-21-10-20-30-46";
+    let sid = LocalSid::from_string(sid_string)?;
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    let sync = |desired: &PathBuf| -> Result<()> {
+        unsafe {
+            sync_persistent_deny_read_acls(
+                temp.path(),
+                sid_string,
+                std::slice::from_ref(desired),
+                sid.as_ptr(),
+            )
+        }?;
+        Ok(())
+    };
+    sync(&first)?;
+    sync(&second)?;
+    unsafe { crate::acl::ensure_allow_write_aces(&first, &[sid.as_ptr()]) }?;
+    let write_allowed = || -> Result<bool> {
+        unsafe {
+            let (dacl, descriptor) = crate::acl::fetch_dacl_handle(&first)?;
+            let allowed = crate::acl::dacl_has_write_allow_for_sid(dacl, sid.as_ptr());
+            win::LocalFree(descriptor as win::HLOCAL);
+            Ok(allowed)
+        }
+    };
+    assert!(write_allowed()?, "precondition: the grant was restored");
+    sync(&second)?;
+    assert!(
+        write_allowed()?,
+        "a later sync must not revoke a retained path"
+    );
     Ok(())
 }

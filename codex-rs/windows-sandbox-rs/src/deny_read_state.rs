@@ -29,7 +29,15 @@ const DENY_READ_ACL_STATE_FILE: &str = "deny_read_acl_state.json";
 
 #[derive(Default, Deserialize, Serialize)]
 struct PersistentDenyReadAclState {
+    /// The paths the latest sync applied for each SID; the next sync revokes
+    /// the ones it no longer applies.
     principals: BTreeMap<String, Vec<PathBuf>>,
+    /// Earlier paths whose deny is still on disk, because `revoke_ace`
+    /// (REVOKE_ACCESS) never removes deny ACEs. Kept only as a record for
+    /// cleanup; never revoked again, since each revocation also strips the
+    /// SID's allow ACEs. Older binaries ignore this field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retained: BTreeMap<String, Vec<PathBuf>>,
 }
 
 /// Reconciles the persistent deny-read ACEs owned by one sandbox principal.
@@ -65,29 +73,44 @@ pub unsafe fn sync_persistent_deny_read_acls(
         .map(|path| lexical_path_key(path))
         .collect::<HashSet<_>>();
 
-    let mut tracked_paths = applied_paths.clone();
-    for path in previous_paths {
-        if !desired_keys.contains(&lexical_path_key(&path)) {
-            let _ = revoke_ace(&path, psid);
-        }
-        // Keep the record of every deny still on disk, keyed by exact
-        // spelling: a folded match may be a distinct case twin, and
-        // `revoke_ace` (REVOKE_ACCESS) never removes deny ACEs, so a dropped
-        // entry would be a deny nothing can find again.
-        let already_tracked = tracked_paths
-            .iter()
-            .any(|tracked| exact_path_key(tracked) == exact_path_key(&path));
-        if !already_tracked && unsafe { deny_may_remain(&path, psid) } {
-            tracked_paths.push(path);
+    let previous_retained = state
+        .retained
+        .get(principal_sid)
+        .cloned()
+        .unwrap_or_default();
+    for path in &previous_paths {
+        if !desired_keys.contains(&lexical_path_key(path)) {
+            let _ = revoke_ace(path, psid);
         }
     }
 
-    if tracked_paths.is_empty() {
+    // Keep the record of every deny still on disk, keyed by exact spelling: a
+    // folded match may be a distinct case twin, and a dropped entry would be a
+    // deny nothing can find again.
+    let mut seen = applied_paths
+        .iter()
+        .map(|path| exact_path_key(path))
+        .collect::<HashSet<_>>();
+    let mut retained_paths = Vec::new();
+    for path in previous_retained.into_iter().chain(previous_paths) {
+        if seen.insert(exact_path_key(&path)) && unsafe { deny_may_remain(&path, psid) } {
+            retained_paths.push(path);
+        }
+    }
+
+    if applied_paths.is_empty() {
         state.principals.remove(principal_sid);
     } else {
         state
             .principals
-            .insert(principal_sid.to_string(), tracked_paths);
+            .insert(principal_sid.to_string(), applied_paths.clone());
+    }
+    if retained_paths.is_empty() {
+        state.retained.remove(principal_sid);
+    } else {
+        state
+            .retained
+            .insert(principal_sid.to_string(), retained_paths);
     }
     store_state(&state_path, &state)?;
 
