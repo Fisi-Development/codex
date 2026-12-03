@@ -21,16 +21,25 @@ pub fn canonical_path_key(path: &Path) -> String {
 /// allow ACE, so a later sandbox allowed only `foo` could keep writing `Foo`.
 ///
 /// The key is the folded key when every directory along the canonical path reports that it looks
-/// names up case-insensitively, so existing SID-map entries keep their keys. Otherwise (a
-/// case-sensitive directory, or a flag that cannot be read) the key is `cs:` plus the exact
-/// canonical path: twins get distinct keys that no earlier build wrote, so neither can pick up a
-/// SID a pre-upgrade run granted under the folded key. The decision reads the directories' flags,
-/// not how other spellings resolve, so junctions or twins named to look like case variants cannot
-/// steer it. A canonical path that is not valid Unicode gets a `raw:` key of its bytes; a path
-/// that does not resolve gets an `unresolved:` key of its spelling (it has no ACL to share).
-pub fn path_identity_key(path: &Path) -> String {
+/// names up case-insensitively, or that its file system has no such flag (FAT, older or remote
+/// file systems: the behaviour before this key existed), so existing SID-map entries keep their
+/// keys. When a directory is case-sensitive the key is `cs:` plus the exact canonical path: twins
+/// get distinct keys that no earlier build wrote, so neither can pick up a SID a pre-upgrade run
+/// granted under the folded key. The decision reads the directories' flags, not how other
+/// spellings resolve, so junctions or twins named to look like case variants cannot steer it.
+///
+/// A flag that cannot be read (the directory does not open, or the query fails for another
+/// reason) is an error, never a guess: setup grants, deny carveouts and the launcher's token each
+/// derive a root's SID separately, and a guess that differed between those calls would put a deny
+/// on one SID while the token carries another. A canonical path that is not valid Unicode gets a
+/// `raw:` key of its bytes; a path that does not resolve gets an `unresolved:` key of its spelling
+/// (it has no ACL to share).
+pub fn path_identity_key(path: &Path) -> std::io::Result<String> {
     let Ok(canonical) = dunce::canonicalize(path) else {
-        return format!("unresolved:{}", path.to_string_lossy().replace('\\', "/"));
+        return Ok(format!(
+            "unresolved:{}",
+            path.to_string_lossy().replace('\\', "/")
+        ));
     };
     let Some(text) = canonical.to_str() else {
         let hex: String = canonical
@@ -39,27 +48,28 @@ pub fn path_identity_key(path: &Path) -> String {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        return format!("raw:{hex}");
+        return Ok(format!("raw:{hex}"));
     };
-    let lookups_fold_case = canonical
-        .ancestors()
-        .skip(1)
-        .all(|dir| dir_is_case_sensitive(dir) == Some(false));
-    if lookups_fold_case {
-        text.replace('\\', "/").to_ascii_lowercase()
-    } else {
-        format!("cs:{}", text.replace('\\', "/"))
+    for dir in canonical.ancestors().skip(1) {
+        if dir_is_case_sensitive(dir)? {
+            return Ok(format!("cs:{}", text.replace('\\', "/")));
+        }
     }
+    Ok(text.replace('\\', "/").to_ascii_lowercase())
 }
 
 /// `FILE_CS_FLAG_CASE_SENSITIVE_DIR` from winbase.h; windows-sys does not export it.
 const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
 
 /// Reads the per-directory case-sensitivity flag, which governs how names inside `dir` are looked
-/// up. `None` when the directory cannot be opened or the file system does not report the flag.
-fn dir_is_case_sensitive(dir: &Path) -> Option<bool> {
+/// up. A file system that does not implement the query reports `false`, as every directory on it
+/// looked names up before the flag existed; any other failure is an error.
+fn dir_is_case_sensitive(dir: &Path) -> std::io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION;
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    use windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
     use windows_sys::Win32::Storage::FileSystem::FILE_CASE_SENSITIVE_INFO;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
     use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
@@ -73,8 +83,7 @@ fn dir_is_case_sensitive(dir: &Path) -> Option<bool> {
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-        .ok()?;
+        .open(dir)?;
     let mut info = FILE_CASE_SENSITIVE_INFO::default();
     // SAFETY: the handle is open for the call and `info` is a correctly sized out buffer.
     let ok = unsafe {
@@ -85,7 +94,18 @@ fn dir_is_case_sensitive(dir: &Path) -> Option<bool> {
             std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
         )
     };
-    (ok != 0).then_some(info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0)
+    if ok != 0 {
+        return Ok(info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0);
+    }
+    let err = std::io::Error::last_os_error();
+    let unsupported = [
+        ERROR_INVALID_FUNCTION,
+        ERROR_INVALID_PARAMETER,
+        ERROR_NOT_SUPPORTED,
+    ]
+    .iter()
+    .any(|code| err.raw_os_error() == Some(*code as i32));
+    if unsupported { Ok(false) } else { Err(err) }
 }
 
 /// Creates `dir` and makes it case-sensitive with fsutil. `None` when this host refuses (no NTFS,
@@ -137,6 +157,9 @@ mod tests {
         let dir = temp.path().join("MixedCase");
         std::fs::create_dir(&dir).expect("create dir");
 
-        assert_eq!(path_identity_key(&dir), canonical_path_key(&dir));
+        assert_eq!(
+            path_identity_key(&dir).expect("identity key"),
+            canonical_path_key(&dir)
+        );
     }
 }

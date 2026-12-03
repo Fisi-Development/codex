@@ -97,7 +97,8 @@ pub fn load_or_create_cap_sids(codex_home: &Path) -> Result<CapSids> {
 pub fn workspace_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String> {
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = path_identity_key(cwd);
+    let key = path_identity_key(cwd)
+        .with_context(|| format!("read case sensitivity along {}", cwd.display()))?;
     if let Some(sid) = caps.workspace_by_cwd.get(&key) {
         return Ok(sid.clone());
     }
@@ -111,7 +112,8 @@ pub fn workspace_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String
 pub fn writable_root_cap_sid_for_path(codex_home: &Path, root: &Path) -> Result<String> {
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = path_identity_key(root);
+    let key = path_identity_key(root)
+        .with_context(|| format!("read case sensitivity along {}", root.display()))?;
     if let Some(sid) = caps.writable_root_by_path.get(&key) {
         return Ok(sid.clone());
     }
@@ -144,11 +146,14 @@ pub fn workspace_write_cap_sids_for_roots<P: AsRef<Path>>(
     cwd: &Path,
     write_roots: &[P],
 ) -> Result<Vec<String>> {
-    let cwd_key = path_identity_key(cwd);
+    let cwd_key = path_identity_key(cwd)
+        .with_context(|| format!("read case sensitivity along {}", cwd.display()))?;
     let mut sids = Vec::with_capacity(write_roots.len());
     for root in write_roots {
         let root = root.as_ref();
-        let sid = if path_identity_key(root) == cwd_key {
+        let root_key = path_identity_key(root)
+            .with_context(|| format!("read case sensitivity along {}", root.display()))?;
+        let sid = if root_key == cwd_key {
             workspace_cap_sid_for_cwd(codex_home, cwd)?
         } else {
             writable_root_cap_sid_for_path(codex_home, root)?
@@ -169,7 +174,8 @@ pub fn workspace_write_cap_sids_for_roots<P: AsRef<Path>>(
 pub fn workspace_write_deny_cap_sid_for_cwd(codex_home: &Path, cwd: &Path) -> Result<String> {
     let path = cap_sid_file(codex_home);
     let mut caps = load_or_create_cap_sids(codex_home)?;
-    let key = path_identity_key(cwd);
+    let key = path_identity_key(cwd)
+        .with_context(|| format!("read case sensitivity along {}", cwd.display()))?;
     if let Some(sid) = caps.write_deny_by_cwd.get(&key) {
         return Ok(sid.clone());
     }

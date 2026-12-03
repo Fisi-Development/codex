@@ -1366,12 +1366,15 @@ fn expand_user_profile_root(roots: Vec<PathBuf>) -> Vec<PathBuf> {
 /// write roots, so matching and deduplication use `path_identity_key`: a folded match would expand a
 /// distinct case-twin of the profile (`C:\Users\royal` beside `C:\Users\Royal` in a
 /// case-sensitive directory) into the real profile's children, and a folded dedup would drop one
-/// of two authorized twins.
+/// of two authorized twins. A root whose key cannot be read is never expanded and is deduplicated
+/// on its exact spelling.
 fn expand_user_profile_root_for(roots: Vec<PathBuf>, user_profile: &Path) -> Vec<PathBuf> {
-    let user_profile_key = path_identity_key(user_profile);
+    let user_profile_key = path_identity_key(user_profile).ok();
     let mut expanded = Vec::new();
     for root in roots {
-        if path_identity_key(&root) == user_profile_key {
+        let is_profile =
+            user_profile_key.is_some() && path_identity_key(&root).ok() == user_profile_key;
+        if is_profile {
             expanded.extend(profile_read_roots(user_profile));
         } else {
             expanded.push(root);
@@ -1380,7 +1383,11 @@ fn expand_user_profile_root_for(roots: Vec<PathBuf>, user_profile: &Path) -> Vec
 
     let mut keyed: Vec<(String, PathBuf)> = expanded
         .into_iter()
-        .map(|root| (path_identity_key(&root), root))
+        .map(|root| {
+            let key = path_identity_key(&root)
+                .unwrap_or_else(|_| format!("unread:{}", root.to_string_lossy()));
+            (key, root)
+        })
         .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     keyed.dedup_by(|a, b| a.0 == b.0);
@@ -1396,9 +1403,14 @@ fn filter_user_profile_root(roots: Vec<PathBuf>) -> Vec<PathBuf> {
 
 /// Drops the user profile itself from the write roots. Matches with `path_identity_key`, as
 /// `expand_user_profile_root_for` does, so an authorized case-twin of the profile survives.
+/// A key that cannot be read falls back to the folded comparison, which drops more roots.
 fn filter_user_profile_root_for(mut roots: Vec<PathBuf>, user_profile: &Path) -> Vec<PathBuf> {
     let user_profile_key = path_identity_key(user_profile);
-    roots.retain(|root| path_identity_key(root) != user_profile_key);
+    let user_profile_folded = canonical_path_key(user_profile);
+    roots.retain(|root| match (&user_profile_key, path_identity_key(root)) {
+        (Ok(profile), Ok(root_key)) => *profile != root_key,
+        _ => canonical_path_key(root) != user_profile_folded,
+    });
     roots
 }
 
