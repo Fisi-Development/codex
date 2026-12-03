@@ -1,3 +1,5 @@
+use crate::acl::dacl_has_read_deny_for_sid;
+use crate::acl::fetch_dacl_handle;
 use crate::acl::revoke_ace;
 use crate::deny_read_acl::apply_deny_read_acls;
 use crate::deny_read_acl::lexical_path_key;
@@ -63,22 +65,65 @@ pub unsafe fn sync_persistent_deny_read_acls(
         .map(|path| lexical_path_key(path))
         .collect::<HashSet<_>>();
 
+    let mut tracked_paths = applied_paths.clone();
     for path in previous_paths {
         if !desired_keys.contains(&lexical_path_key(&path)) {
             let _ = revoke_ace(&path, psid);
         }
+        // Keep the record of every deny still on disk, keyed by exact
+        // spelling: a folded match may be a distinct case twin, and
+        // `revoke_ace` (REVOKE_ACCESS) never removes deny ACEs, so a dropped
+        // entry would be a deny nothing can find again.
+        let already_tracked = tracked_paths
+            .iter()
+            .any(|tracked| exact_path_key(tracked) == exact_path_key(&path));
+        if !already_tracked && unsafe { deny_may_remain(&path, psid) } {
+            tracked_paths.push(path);
+        }
     }
 
-    if applied_paths.is_empty() {
+    if tracked_paths.is_empty() {
         state.principals.remove(principal_sid);
     } else {
         state
             .principals
-            .insert(principal_sid.to_string(), applied_paths.clone());
+            .insert(principal_sid.to_string(), tracked_paths);
     }
     store_state(&state_path, &state)?;
 
     Ok(applied_paths)
+}
+
+/// Separator- and trailing-slash-normalized spelling, without case folding:
+/// two spellings that differ only in case may name two objects.
+fn exact_path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Whether `path` may still carry a deny-read ACE for the SID. Only a path
+/// whose object is gone is known to carry none; an unreadable DACL counts as
+/// a remaining deny so its record is kept.
+unsafe fn deny_may_remain(path: &Path, psid: *mut c_void) -> bool {
+    match unsafe { fetch_dacl_handle(path) } {
+        Ok((dacl, descriptor)) => {
+            let denied = unsafe { dacl_has_read_deny_for_sid(dacl, psid) };
+            if !descriptor.is_null() {
+                unsafe { win::LocalFree(descriptor as win::HLOCAL) };
+            }
+            denied
+        }
+        Err(_) => path_may_exist(path),
+    }
+}
+
+fn path_may_exist(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => !matches!(err.kind(), std::io::ErrorKind::NotFound),
+    }
 }
 
 fn load_state(path: &Path) -> Result<PersistentDenyReadAclState> {
