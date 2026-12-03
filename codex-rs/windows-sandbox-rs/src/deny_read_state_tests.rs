@@ -589,8 +589,8 @@ fn a_legacy_state_rewrite_keeps_the_retained_record() -> Result<()> {
     Ok(())
 }
 
-/// A retained path applied again leaves the record only after the state file
-/// lists it, so a failed state save leaves its deny recorded somewhere.
+/// A retained path applied again stays recorded until the state file lists
+/// it: a failed sync leaves it in the record, and a later sync moves it.
 #[test]
 fn a_failed_state_save_keeps_a_reactivated_record() -> Result<()> {
     let temp = TempDir::new()?;
@@ -616,8 +616,7 @@ fn a_failed_state_save_keeps_a_reactivated_record() -> Result<()> {
         vec![first.clone()]
     );
 
-    // A delete-access holder makes the state save time out after the record
-    // save has run.
+    // A delete-access holder makes the state file unwritable.
     let state_path = sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE);
     let holder = OpenOptions::new()
         .access_mode(winfs::DELETE)
