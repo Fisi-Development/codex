@@ -104,9 +104,14 @@ pub unsafe fn sync_persistent_deny_read_acls(
     // Existing records are carried as they are; only paths entering the
     // record are checked, so no sync keeps probing retired paths.
     let mut retained_paths = Vec::new();
+    // Records that are applied again; they leave the record only after the
+    // state file lists them.
+    let mut reactivated = Vec::new();
     for path in previous_retained {
         if seen.insert(exact_path_key(&path)) {
             retained_paths.push(path);
+        } else {
+            reactivated.push(path);
         }
     }
     for path in previous_paths {
@@ -122,19 +127,35 @@ pub unsafe fn sync_persistent_deny_read_acls(
             .principals
             .insert(principal_sid.to_string(), applied_paths.clone());
     }
-    if retained_paths.is_empty() {
-        retained.principals.remove(principal_sid);
-    } else {
-        retained
-            .principals
-            .insert(principal_sid.to_string(), retained_paths);
-    }
-    // Save the record first, so a path leaving the applied set is never in
-    // neither file.
+    // Save in an order where every deny Codex applied is in at least one file
+    // after each step: first the record with both leaving and reactivated
+    // paths, then the state, then the record without the reactivated ones.
+    let interim_paths = retained_paths
+        .iter()
+        .chain(&reactivated)
+        .cloned()
+        .collect::<Vec<_>>();
+    set_principal_paths(&mut retained.principals, principal_sid, interim_paths);
     store_json(&retained_path, &retained)?;
     store_state(&state_path, &state)?;
+    if !reactivated.is_empty() {
+        set_principal_paths(&mut retained.principals, principal_sid, retained_paths);
+        store_json(&retained_path, &retained)?;
+    }
 
     Ok(applied_paths)
+}
+
+fn set_principal_paths(
+    principals: &mut BTreeMap<String, Vec<PathBuf>>,
+    principal_sid: &str,
+    paths: Vec<PathBuf>,
+) {
+    if paths.is_empty() {
+        principals.remove(principal_sid);
+    } else {
+        principals.insert(principal_sid.to_string(), paths);
+    }
 }
 
 /// Separator- and trailing-slash-normalized spelling, without case folding:

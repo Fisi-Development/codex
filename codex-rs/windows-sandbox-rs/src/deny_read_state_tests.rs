@@ -588,3 +588,56 @@ fn a_legacy_state_rewrite_keeps_the_retained_record() -> Result<()> {
     );
     Ok(())
 }
+
+/// A retained path applied again leaves the record only after the state file
+/// lists it, so a failed state save leaves its deny recorded somewhere.
+#[test]
+fn a_failed_state_save_keeps_a_reactivated_record() -> Result<()> {
+    let temp = TempDir::new()?;
+    fs::create_dir(sandbox_dir(temp.path()))?;
+    let sid_string = "S-1-5-21-10-20-30-48";
+    let sid = LocalSid::from_string(sid_string)?;
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    let sync = |desired: &PathBuf| -> Result<Vec<PathBuf>> {
+        unsafe {
+            sync_persistent_deny_read_acls(
+                temp.path(),
+                sid_string,
+                std::slice::from_ref(desired),
+                sid.as_ptr(),
+            )
+        }
+    };
+    sync(&first)?;
+    sync(&second)?;
+    assert_eq!(
+        load_retained(temp.path())?.principals[sid_string],
+        vec![first.clone()]
+    );
+
+    // A delete-access holder makes the state save time out after the record
+    // save has run.
+    let state_path = sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE);
+    let holder = OpenOptions::new()
+        .access_mode(winfs::DELETE)
+        .share_mode(winfs::FILE_SHARE_READ | winfs::FILE_SHARE_WRITE | winfs::FILE_SHARE_DELETE)
+        .open(&state_path)?;
+    sync(&first).expect_err("the state save must fail while held");
+    drop(holder);
+    assert_eq!(
+        load_state(&state_path)?.principals[sid_string],
+        vec![second.clone()]
+    );
+    assert!(
+        load_retained(temp.path())?.principals[sid_string].contains(&first),
+        "the reactivated path stays recorded until the state lists it"
+    );
+
+    sync(&first)?;
+    assert_eq!(
+        load_retained(temp.path())?.principals[sid_string],
+        vec![second]
+    );
+    Ok(())
+}
