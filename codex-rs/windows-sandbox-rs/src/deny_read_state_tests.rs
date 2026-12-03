@@ -404,7 +404,6 @@ fn stale_case_alias_of_a_desired_object_keeps_its_deny() -> Result<()> {
             desired.display()
         );
     }
-    let state = load_state(&sandbox_dir(temp.path()).join(DENY_READ_ACL_STATE_FILE))?;
     assert!(
         load_retained(temp.path())?.principals[sid_string].contains(&old_spelling),
         "the old spelling's record is retained, not silently dropped"
