@@ -1366,7 +1366,8 @@ fn expand_user_profile_root(roots: Vec<PathBuf>) -> Vec<PathBuf> {
 /// write roots, so matching and deduplication use `path_identity_key`: a folded match would expand a
 /// distinct case-twin of the profile (`C:\Users\royal` beside `C:\Users\Royal` in a
 /// case-sensitive directory) into the real profile's children, and a folded dedup would drop one
-/// of two authorized twins. A root whose key cannot be resolved is dropped.
+/// of two authorized twins. A root whose key cannot be read is never expanded and is deduplicated
+/// on its exact spelling.
 fn expand_user_profile_root_for(roots: Vec<PathBuf>, user_profile: &Path) -> Vec<PathBuf> {
     let user_profile_key = path_identity_key(user_profile).ok();
     let mut expanded = Vec::new();
@@ -1380,11 +1381,13 @@ fn expand_user_profile_root_for(roots: Vec<PathBuf>, user_profile: &Path) -> Vec
         }
     }
 
-    // A root whose key cannot be resolved (such as a dangling junction among the profile's
-    // children) is dropped: it can take no ACL, and the SID lookup would fail the whole launch.
     let mut keyed: Vec<(String, PathBuf)> = expanded
         .into_iter()
-        .filter_map(|root| path_identity_key(&root).ok().map(|key| (key, root)))
+        .map(|root| {
+            let key = path_identity_key(&root)
+                .unwrap_or_else(|_| format!("unread:{}", root.to_string_lossy()));
+            (key, root)
+        })
         .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     keyed.dedup_by(|a, b| a.0 == b.0);
@@ -2275,21 +2278,6 @@ mod tests {
                 "offline firewall settings changed (stored_ports=[3128], desired_ports=[1081, 8080], stored_allow_local_binding=false, desired_allow_local_binding=true)"
                     .to_string()
             )
-        );
-    }
-
-    #[test]
-    fn expansion_drops_a_root_that_does_not_resolve() {
-        let tmp = TempDir::new().expect("tempdir");
-        let profile = tmp.path().join("profile");
-        let kept = tmp.path().join("kept");
-        fs::create_dir_all(&profile).expect("create profile");
-        fs::create_dir_all(&kept).expect("create kept");
-        let dangling = tmp.path().join("gone");
-
-        assert_eq!(
-            super::expand_user_profile_root_for(vec![kept.clone(), dangling], &profile),
-            vec![kept]
         );
     }
 

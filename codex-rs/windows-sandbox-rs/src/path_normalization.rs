@@ -29,12 +29,21 @@ pub fn canonical_path_key(path: &Path) -> String {
 /// directories' flags, not how other spellings resolve, so junctions or twins named to look like
 /// case variants cannot steer it.
 ///
-/// A path that does not resolve, or a flag that cannot be read, is an error, never a guess: setup
-/// grants, deny carveouts and the launcher's token each derive a root's SID separately, and a
-/// guess that differed between those calls would put a deny on one SID while the token carries
-/// another. A canonical path that is not valid Unicode gets a `raw:` key of its bytes.
+/// A path that does not canonicalize (a dangling junction, one behind an untrusted mount point,
+/// a reserved name such as `nul`) is keyed by its own absolute spelling, with the same ancestor
+/// check: the key is the same on every call, and the same as the canonical key whenever the
+/// spelling is already canonical, as write roots are (`canonical_existing`, `read_dir` children),
+/// so a canonicalization that fails in one pass and succeeds in another still yields one key. A
+/// relative path that does not canonicalize, or a flag that cannot be read, is an error, never a
+/// guess: setup grants, deny carveouts and the launcher's token each derive a root's SID
+/// separately, and a guess that differed between those calls would put a deny on one SID while
+/// the token carries another. A path that is not valid Unicode gets a `raw:` key of its bytes.
 pub fn path_identity_key(path: &Path) -> std::io::Result<String> {
-    let canonical = dunce::canonicalize(path)?;
+    let canonical = match dunce::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(_) if path.is_absolute() => dunce::simplified(path).components().collect(),
+        Err(err) => return Err(err),
+    };
     let Some(text) = canonical.to_str() else {
         let hex: String = canonical
             .as_os_str()
@@ -141,6 +150,22 @@ mod tests {
             canonical_path_key(windows_style),
             canonical_path_key(slash_style)
         );
+    }
+
+    #[test]
+    fn identity_key_of_a_path_that_does_not_resolve_is_its_spelling() {
+        // A dangling junction among the profile's children must neither fail the launch nor get
+        // a key that changes between setup and token creation: it keeps the key earlier builds
+        // gave it (the folded spelling), and a relative path that does not resolve is an error.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = dunce::canonicalize(temp.path()).expect("canonical temp");
+        let missing = base.join("Gone");
+
+        assert_eq!(
+            path_identity_key(&missing).expect("identity key"),
+            canonical_path_key(&missing)
+        );
+        assert!(path_identity_key(Path::new("no-such-relative-dir-for-test")).is_err());
     }
 
     #[test]
