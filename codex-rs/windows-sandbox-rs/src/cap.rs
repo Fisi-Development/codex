@@ -18,9 +18,12 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
 use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
+use windows_sys::Win32::Storage::FileSystem::LOCKFILE_FAIL_IMMEDIATELY;
 use windows_sys::Win32::Storage::FileSystem::LockFileEx;
 use windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING;
 use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
@@ -68,6 +71,8 @@ fn make_random_cap_sid_string() -> String {
     format!("S-1-5-21-{a}-{b}-{c}-{d}")
 }
 
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn lock_caps(codex_home: &Path) -> Result<File> {
     fs::create_dir_all(codex_home)
         .with_context(|| format!("create cap sid dir {}", codex_home.display()))?;
@@ -78,22 +83,39 @@ fn lock_caps(codex_home: &Path) -> Result<File> {
         .truncate(false)
         .open(&path)
         .with_context(|| format!("open cap sid lock {}", path.display()))?;
-    let mut overlapped = OVERLAPPED::default();
-    // SAFETY: The file is opened for synchronous I/O and stays open until the caller
-    // drops it. The zeroed OVERLAPPED supplies byte offset zero for this blocking lock.
-    let locked = unsafe {
-        LockFileEx(
-            file.as_raw_handle(),
-            LOCKFILE_EXCLUSIVE_LOCK,
-            /*dwreserved*/ 0,
-            /*nnumberofbytestolocklow*/ 1,
-            /*nnumberofbytestolockhigh*/ 0,
-            &mut overlapped,
-        )
-    };
-    if locked == 0 {
-        return Err(io::Error::last_os_error())
-            .with_context(|| format!("lock cap sid file {}", path.display()));
+    // Fail fast and retry for a bounded time: anyone who can read the lock file (a
+    // sandboxed child included) can hold a byte-range lock, so never wait forever.
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        let mut overlapped = OVERLAPPED::default();
+        // SAFETY: The file is opened for synchronous I/O and stays open until the caller
+        // drops it. The zeroed OVERLAPPED supplies byte offset zero for this lock.
+        let locked = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                /*dwreserved*/ 0,
+                /*nnumberofbytestolocklow*/ 1,
+                /*nnumberofbytestolockhigh*/ 0,
+                &mut overlapped,
+            )
+        };
+        if locked != 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error().map(|code| code as u32) != Some(ERROR_LOCK_VIOLATION)
+            || Instant::now() >= deadline
+        {
+            return Err(err).with_context(|| {
+                format!(
+                    "lock cap sid file {} (held by another process for over {}s?)",
+                    path.display(),
+                    LOCK_TIMEOUT.as_secs()
+                )
+            });
+        }
+        thread::sleep(Duration::from_millis(25));
     }
     Ok(file)
 }

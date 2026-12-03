@@ -5,7 +5,7 @@ use crate::path_normalization::canonicalize_path;
 use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
 use crate::setup::SandboxSetupRequest;
 use crate::setup::SetupRootOverrides;
-use crate::setup::build_payload_deny_write_paths;
+use crate::setup::build_payload_deny_write_paths_for_roots;
 use crate::setup::build_payload_roots;
 use crate::setup::gather_read_roots;
 use crate::spawn_prep::LegacySessionSecurity;
@@ -118,6 +118,11 @@ impl DesktopPolicy {
             )
         });
         let (read_roots, write_roots) = build_payload_roots(&request, &overrides, runtime);
+        let deny_write_paths = build_payload_deny_write_paths_for_roots(
+            &request,
+            overrides.deny_write_paths,
+            &write_roots,
+        );
         Ok(Self {
             uses_write_capabilities: request
                 .permissions
@@ -137,7 +142,7 @@ impl DesktopPolicy {
             )?
             .into_iter()
             .collect(),
-            deny_write_paths: build_payload_deny_write_paths(&request, overrides.deny_write_paths)
+            deny_write_paths: deny_write_paths
                 .into_iter()
                 .map(|path| canonicalize_path(&path))
                 .collect(),

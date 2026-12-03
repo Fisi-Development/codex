@@ -1334,6 +1334,7 @@ pub(crate) fn build_payload_roots(
     (read_roots, write_roots)
 }
 
+#[cfg(test)]
 pub(crate) fn build_payload_deny_write_paths(
     request: &SandboxSetupRequest<'_>,
     explicit_deny_write_paths: Option<Vec<PathBuf>>,
@@ -1348,7 +1349,7 @@ pub(crate) fn build_payload_deny_write_paths(
     build_payload_deny_write_paths_for_roots(request, explicit_deny_write_paths, &write_roots)
 }
 
-fn build_payload_deny_write_paths_for_roots(
+pub(crate) fn build_payload_deny_write_paths_for_roots(
     request: &SandboxSetupRequest<'_>,
     explicit_deny_write_paths: Option<Vec<PathBuf>>,
     write_roots: &[PathBuf],
@@ -2878,6 +2879,42 @@ mod tests {
             deny_write_paths.contains(&canonical_home),
             "CODEX_HOME under write root {} is not denied: {deny_write_paths:?}",
             ancestor_root.display()
+        );
+    }
+
+    #[test]
+    fn payload_deny_write_paths_use_the_resolved_write_roots() {
+        let tmp = TempDir::new().expect("tempdir");
+        let override_root = tmp.path().join("override-root");
+        let codex_home = override_root.join("codex-home");
+        let command_cwd = tmp.path().join("workspace");
+        fs::create_dir_all(&codex_home).expect("create codex home");
+        fs::create_dir_all(&command_cwd).expect("create workspace");
+        let permission_profile = workspace_write_profile(
+            &[],
+            /*exclude_tmpdir_env_var*/ true,
+            /*exclude_slash_tmp*/ true,
+        );
+        let workspace_roots = workspace_roots_for(command_cwd.as_path());
+        let permissions = permissions_for(&permission_profile, workspace_roots.as_slice());
+        let request = super::SandboxSetupRequest {
+            permissions: &permissions,
+            command_cwd: &command_cwd,
+            env_map: &HashMap::new(),
+            codex_home: &codex_home,
+            proxy_enforced: false,
+        };
+        let canonical_home = dunce::canonicalize(&codex_home).expect("canonical codex home");
+
+        // The permission-derived roots do not contain CODEX_HOME; an override root does.
+        assert!(!super::build_payload_deny_write_paths(&request, None).contains(&canonical_home));
+        let override_roots = vec![dunce::canonicalize(&override_root).expect("canonical root")];
+        let deny_write_paths =
+            super::build_payload_deny_write_paths_for_roots(&request, None, &override_roots);
+
+        assert!(
+            deny_write_paths.contains(&canonical_home),
+            "override root containing CODEX_HOME left it writable: {deny_write_paths:?}"
         );
     }
 
