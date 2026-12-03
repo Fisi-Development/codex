@@ -104,12 +104,13 @@ fn lock_caps(codex_home: &Path) -> Result<File> {
             break;
         }
         let err = io::Error::last_os_error();
-        if err.raw_os_error().map(|code| code as u32) != Some(ERROR_LOCK_VIOLATION)
-            || Instant::now() >= deadline
-        {
+        if err.raw_os_error().map(|code| code as u32) != Some(ERROR_LOCK_VIOLATION) {
+            return Err(err).with_context(|| format!("lock cap sid file {}", path.display()));
+        }
+        if Instant::now() >= deadline {
             return Err(err).with_context(|| {
                 format!(
-                    "lock cap sid file {} (held by another process for over {}s?)",
+                    "lock cap sid file {}: another process held it for over {}s",
                     path.display(),
                     LOCK_TIMEOUT.as_secs()
                 )
@@ -219,7 +220,7 @@ fn load_or_create_cap_sids_locked(codex_home: &Path) -> Result<CapSids> {
     };
     let mut result = read();
     // A binary without this lock may be mid-write (it truncates in place), so give
-    // unparseable content a short while to settle before treating it as corrupt.
+    // unparsable content a short while to settle before treating it as corrupt.
     for _ in 0..20 {
         match &result {
             Ok(bytes)
