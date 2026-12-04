@@ -1,5 +1,6 @@
 """Tests for codex_mxc.py: python -m unittest local-patches/test_codex_mxc.py"""
 import io
+import re
 from contextlib import redirect_stdout
 from pathlib import Path
 import sys
@@ -139,10 +140,25 @@ class StageTests(unittest.TestCase):
         self.assertEqual(fs[HOME + r'\git'], 'read')
         self.assertEqual(codex_mxc.render(again, 'rollback', HOME), NAMED)
 
-    def test_derived_denies_are_not_recorded(self):
+    def test_restage_never_drops_a_deny_already_in_the_block(self):
         once = stage(NAMED, extra_denies=[HOME + r'\.keys'])
-        self.assertEqual(profile_of(once)['filesystem'][HOME + r'\.keys'], 'deny')
-        self.assertNotIn(HOME + r'\.keys', profile_of(stage(once))['filesystem'])
+        self.assertEqual(profile_of(stage(once))['filesystem'][HOME + r'\.keys'], 'deny')
+        # A block written before denies were recorded (round-two format) keeps its denies too.
+        older = re.sub(r'"deny": \[[^\]]*\], ', '', once)
+        self.assertNotIn('"deny"', older.split('\n')[[l.startswith(codex_mxc.START) for l in older.split('\n')].index(True)])
+        self.assertEqual(profile_of(stage(older))['filesystem'][HOME + r'\.keys'], 'deny')
+
+    def test_a_moved_end_marker_is_refused_not_deleting_settings(self):
+        staged = stage(NAMED)
+        moved = staged.replace(codex_mxc.END + '\n', '') + '\n[tui]\nx = 1\n' + codex_mxc.END + '\n'
+        for mode in ('stage', 'rollback'):
+            with self.subTest(mode=mode), self.assertRaises(codex_mxc.StageError):
+                codex_mxc.render(moved, mode, HOME)
+
+    def test_the_profile_folder_itself_is_never_granted(self):
+        fs = profile_of(stage(NAMED, read_roots=[HOME, HOME + r'\git']))['filesystem']
+        self.assertNotIn(HOME, fs)
+        self.assertEqual(fs[HOME + r'\git'], 'read')
 
     def test_unusual_windows_tables_are_refused_not_crashed(self):
         for text in (
@@ -211,6 +227,13 @@ class SshDependencyTests(unittest.TestCase):
             self.assertEqual(codex_mxc.ssh_dependency_children(profile),
                              ['.agent', '.control', '.quoted', '.ssh', 'ssh-keys'])
 
+    def test_dot_dot_paths_resolve_to_the_real_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            (profile / '.ssh').mkdir()
+            (profile / '.ssh' / 'config').write_text('IdentityFile "${HOME}/.ssh/../.keys/example"\n')
+            self.assertEqual(codex_mxc.ssh_dependency_children(profile), ['.keys', '.ssh'])
+
     def test_no_ssh_config_means_only_the_ssh_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(codex_mxc.ssh_dependency_children(tmp), ['.ssh'])
@@ -274,6 +297,13 @@ class RunTests(unittest.TestCase):
             backup_after = backup.read_text()
             self.assertEqual(self.run_quiet('stage', tmp)[0], 0)  # restage keeps the original backup
             self.assertEqual(backup.read_text(), backup_after)
+
+    def test_a_marker_inside_a_comment_still_gets_a_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            text = NAMED.replace('model = "gpt"', 'model = "gpt"  # see codex-mxc:start notes')
+            self.make_homes(tmp, text)
+            self.assertEqual(self.run_quiet('stage', tmp)[0], 0)
+            self.assertEqual((Path(tmp) / '.codex' / 'config.toml.pre-mxc').read_text(), text)
 
     def test_rollback_leaves_unstaged_homes_alone(self):
         with tempfile.TemporaryDirectory() as tmp:

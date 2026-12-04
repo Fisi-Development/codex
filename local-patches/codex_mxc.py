@@ -225,10 +225,15 @@ def ssh_dependency_children(profile):
 
     found.add(ssh / 'config')  # upstream always lists ~/.ssh/config itself
     visit(ssh / 'config', 0)
+    def canonical(path):
+        path = Path(os.path.normpath(path))
+        return Path(os.path.realpath(path)) if path.exists() else path
+
+    profile = canonical(profile)
     children = set()
     for path in found:
         try:
-            relative = path.relative_to(profile)
+            relative = canonical(path).relative_to(profile)
         except ValueError:
             continue
         if relative.parts:
@@ -244,7 +249,7 @@ def profile_block(original, profile_root, network, denies=(), read_roots=()):
             seen.add(path.lower())
             deny_paths.append(path)
     reads = [exact_path(p) for p in read_roots
-             if inside(p, root) and not inside(p, root / 'AppData')
+             if inside(p, root) and not inside(root, p) and not inside(p, root / 'AppData')
              and not any(inside(p, d) for d in deny_paths)]
     lines = [
         f'{START} {json.dumps(original, sort_keys=True)} (codex-repatch local-patches/codex_mxc.py; edits here are replaced)',
@@ -273,6 +278,19 @@ def split_block(lines):
         raise StageError('codex-mxc block from an older codex_mxc.py records no original settings; '
                          'restore config.toml.pre-mxc by hand, then stage again')
     original = json.loads(match.group(1))
+    try:
+        block = tomllib.loads('\n'.join(lines[starts[0] + 1:ends[0]]))
+    except tomllib.TOMLDecodeError as error:
+        raise StageError(f'codex-mxc block does not parse on its own ({error}); left unchanged') from None
+    # Only what this script writes may sit between the markers: anything else means a
+    # marker moved, and removing the block would delete the user's settings.
+    windows = block.get('windows', {})
+    if (set(block) - {'permissions', 'windows'} or set(block.get('permissions', {})) != {PROFILE}
+            or set(windows) - {'sandbox'}):
+        raise StageError('codex-mxc block holds settings this script did not write; left unchanged')
+    filesystem = block['permissions'][PROFILE].get('filesystem', {})
+    kept = sorted(path for path, access in filesystem.items() if access == 'deny')
+    original = {**original, 'deny': sorted(set(original.get('deny', [])) | set(kept))}
     begin = starts[0] - 1 if starts[0] > 0 and not lines[starts[0] - 1].strip() else starts[0]
     return lines[:begin] + lines[ends[0] + 1:], original
 
@@ -403,7 +421,12 @@ def render(text, mode, profile_root, denies=(), read_roots=(), extra_denies=()):
     else:
         if original is None:
             original = settings(rest)
-        original = {**original, 'deny': sorted(set(original.get('deny', [])) | {exact_path(d) for d in denies})}
+        # Record every deny beyond the fixed exclusions (explicit, ssh-derived and any
+        # already in the block), so no later stage can drop one.
+        root = PureWindowsPath(exact_path(profile_root))
+        fixed = {str(root / name).lower() for name in EXCLUSIONS}
+        wanted = set(original.get('deny', [])) | {exact_path(d) for d in list(denies) + list(extra_denies)}
+        original = {**original, 'deny': sorted(d for d in wanted if d.lower() not in fixed)}
         network = network_for(rest, original)
         target = STAGED
     lines = set_top_level(lines, 'default_permissions', target['default_permissions'])
@@ -413,7 +436,7 @@ def render(text, mode, profile_root, denies=(), read_roots=(), extra_denies=()):
     block = []
     if mode == 'stage':
         block = profile_block(original, profile_root, network,
-                              list(extra_denies) + original['deny'], read_roots)
+                              original['deny'], read_roots)
         if not has_windows:
             block = block[:-1] + ['', '[windows]', f'sandbox = "{target["sandbox"]}"', END]
     if block:
@@ -498,7 +521,7 @@ def run(mode, home, skip=DEFAULT_SKIP, denies=(), profile_root=None, read_roots=
                 print(f'{label}: already {DONE[mode]}')
                 continue
             backup = config.with_name('config.toml.pre-mxc')
-            if mode == 'stage' and START not in text:
+            if mode == 'stage' and not any(line.startswith(START) for line in text.splitlines()):
                 write_atomic(backup, text)  # refreshed while unstaged, so it is the latest original
             write_atomic(config, new, before)
             print(f'{label}: {DONE[mode]}')
