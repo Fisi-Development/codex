@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_mxc  # noqa: E402
 
 HOME = r'C:\Users\someone'
-LEGACY_CONFIG = '''model = "gpt"
+NAMED = '''model = "gpt"
 default_permissions = ":workspace"
 sandbox_mode = "workspace-write"
 
@@ -32,117 +32,215 @@ network_access = true
 extra_policy = "# policy [windows]\\nsandbox = nope"
 # shared-authorization-policy:end
 '''
+IMPLIED = '''sandbox_mode = "workspace-write"
+
+[windows]
+sandbox = "unelevated"
+
+[sandbox_workspace_write]
+network_access = true
+'''
 
 
-class RenderTests(unittest.TestCase):
-    def test_stage_switches_to_mxc_with_credential_denies(self):
-        new = codex_mxc.render(LEGACY_CONFIG, 'stage', HOME)
+def stage(text, **kw):
+    return codex_mxc.render(text, 'stage', HOME, **kw)
+
+
+def profile_of(text):
+    return tomllib.loads(text)['permissions']['workspace-mxc']
+
+
+class StageTests(unittest.TestCase):
+    def test_stage_selects_mxc_and_denies_the_legacy_exclusions(self):
+        new = stage(NAMED)
         parsed = tomllib.loads(new)
         self.assertEqual(parsed['default_permissions'], 'workspace-mxc')
         self.assertEqual(parsed['windows'], {'sandbox': 'mxc'})
         profile = parsed['permissions']['workspace-mxc']
         self.assertEqual(profile['extends'], ':workspace')
-        self.assertEqual(profile['network'], {'enabled': True})
         fs = profile['filesystem']
-        self.assertEqual(fs[r'C:\Users\someone\.ssh'], 'deny')
-        self.assertEqual(fs[r'C:\Users\someone\.aws'], 'deny')
-        self.assertEqual(fs[r'C:\Users\someone\.gnupg'], 'deny')
-        self.assertEqual(set(fs.values()), {'deny'})
+        for name in ('.ssh', '.aws', '.gnupg', '.kube', '.docker', '.config'):
+            self.assertEqual(fs[HOME + '\\' + name], 'deny')
         self.assertEqual(len(fs), 12)
-        # Everything else survives byte for byte.
-        for line in LEGACY_CONFIG.splitlines():
-            if 'elevated' not in line and ':workspace"' not in line:
-                self.assertIn(line, new.splitlines())
 
-    def test_stage_is_idempotent_and_check_sees_it(self):
-        once = codex_mxc.render(LEGACY_CONFIG, 'stage', HOME)
-        self.assertEqual(codex_mxc.render(once, 'stage', HOME), once)
+    def test_everything_outside_the_managed_settings_survives_byte_for_byte(self):
+        new = stage(NAMED)
+        kept = [l for l in NAMED.splitlines() if 'elevated' not in l and l != 'default_permissions = ":workspace"']
+        before_block = new.split(codex_mxc.START)[0].splitlines()[:-1]
+        self.assertEqual([l for l in before_block if l in kept], kept)
+        self.assertEqual(new.split(codex_mxc.END)[1], '\n')
+        self.assertTrue(new.startswith('model = "gpt"\ndefault_permissions = "workspace-mxc"\n'))
 
-    def test_rollback_restores_legacy_settings(self):
-        staged = codex_mxc.render(LEGACY_CONFIG, 'stage', HOME)
-        back = codex_mxc.render(staged, 'rollback', HOME)
-        self.assertEqual(tomllib.loads(back), tomllib.loads(LEGACY_CONFIG))
-        self.assertNotIn('codex-mxc', back)
+    def test_named_workspace_keeps_network_restricted(self):
+        # An explicit default_permissions ignores [sandbox_workspace_write].network_access.
+        self.assertEqual(profile_of(stage(NAMED))['network'], {'enabled': False})
 
-    def test_volume_junctions_get_read_grants(self):
-        roots = [r'C:\Users\someone\git', r'C:\Users\someone\.t3\worktrees']
-        new = codex_mxc.render(LEGACY_CONFIG, 'stage', HOME, roots)
-        fs = tomllib.loads(new)['permissions']['workspace-mxc']['filesystem']
-        self.assertEqual(fs[r'C:\Users\someone\git'], 'read')
-        self.assertEqual(fs[r'C:\Users\someone\.t3\worktrees'], 'read')
-        self.assertEqual(codex_mxc.render(new, 'stage', HOME, roots), new)
-        # A junction that appears later makes check report the home as stale.
-        self.assertNotEqual(codex_mxc.render(new, 'stage', HOME, roots + [r'C:\Users\someone\src']), new)
+    def test_implied_workspace_keeps_its_network_setting(self):
+        self.assertEqual(profile_of(stage(IMPLIED))['network'], {'enabled': True})
+        off = IMPLIED.replace('network_access = true', 'network_access = false')
+        self.assertEqual(profile_of(stage(off))['network'], {'enabled': False})
 
-    def test_network_follows_workspace_write_setting(self):
-        config = LEGACY_CONFIG.replace('network_access = true', 'network_access = false')
-        parsed = tomllib.loads(codex_mxc.render(config, 'stage', HOME))
-        self.assertEqual(parsed['permissions']['workspace-mxc']['network'], {'enabled': False})
+    def test_selections_the_profile_cannot_reproduce_are_refused(self):
+        refused = [
+            NAMED.replace(':workspace', ':read-only'),
+            NAMED.replace('default_permissions = ":workspace"\n', '').replace('"workspace-write"', '"danger-full-access"'),
+            IMPLIED.replace('network_access = true', 'network_access = true\nwritable_roots = ["D:\\\\x"]'),
+            IMPLIED.replace('network_access = true', 'exclude_tmpdir_env_var = true'),
+            NAMED.replace('sandbox = "elevated"', 'sandbox = "elevated"\nallow_mxc = false'),
+        ]
+        for text in refused:
+            with self.subTest(text=text[:60]), self.assertRaises(codex_mxc.StageError):
+                stage(text)
+
+    def test_stage_is_idempotent(self):
+        once = stage(NAMED)
+        self.assertEqual(stage(once), once)
+
+    def test_ssh_dependency_and_extra_denies_are_added_once(self):
+        new = stage(NAMED, denies=[HOME + r'\.keys', HOME + r'\.ssh'])
+        fs = profile_of(new)['filesystem']
+        self.assertEqual(fs[HOME + r'\.keys'], 'deny')
+        self.assertEqual(len(fs), 13)
+
+    def test_mount_folders_get_read_grants_unless_denied(self):
+        roots = [HOME + r'\git', HOME + r'\.t3\worktrees', HOME + r'\.ssh\mounted']
+        new = stage(NAMED, read_roots=roots)
+        fs = profile_of(new)['filesystem']
+        self.assertEqual(fs[HOME + r'\git'], 'read')
+        self.assertEqual(fs[HOME + r'\.t3\worktrees'], 'read')
+        self.assertNotIn(HOME + r'\.ssh\mounted', fs)
+        self.assertEqual(stage(new, read_roots=roots), new)
+        self.assertNotEqual(stage(new, read_roots=roots + [HOME + r'\src']), new)
+
+    def test_glob_and_relative_paths_are_refused(self):
+        for bad in (r'C:\Users\a[1]', 'relative\\home', r'C:\Users\x*'):
+            with self.subTest(bad=bad), self.assertRaises(codex_mxc.StageError):
+                codex_mxc.render(NAMED, 'stage', bad)
+        with self.assertRaises(codex_mxc.StageError):
+            stage(NAMED, denies=[r'C:\Users\someone\.k?ys'])
 
     def test_config_without_windows_table_gets_one(self):
-        config = 'model = "gpt"\n\n[tui]\nx = 1\n'
-        parsed = tomllib.loads(codex_mxc.render(config, 'stage', HOME))
+        config = 'default_permissions = ":workspace"\n\n[tui]\nx = 1\n'
+        parsed = tomllib.loads(stage(config))
         self.assertEqual(parsed['windows'], {'sandbox': 'mxc'})
-        self.assertEqual(parsed['default_permissions'], 'workspace-mxc')
         self.assertEqual(parsed['tui'], {'x': 1})
 
-    def test_crlf_is_kept(self):
-        crlf = LEGACY_CONFIG.replace('\n', '\r\n')
-        new = codex_mxc.render(crlf, 'stage', HOME)
+    def test_unusual_windows_tables_are_refused_not_crashed(self):
+        for text in (
+            'default_permissions = ":workspace"\nwindows = { sandbox = "elevated" }\n',
+            'default_permissions = ":workspace"\n["windows"]\nsandbox = "elevated"\n',
+            'default_permissions = ":workspace"\n[[windows]]\nsandbox = "elevated"\n',
+            '\ufeff' + NAMED,
+        ):
+            with self.subTest(text=text[:50]), self.assertRaises(codex_mxc.StageError):
+                stage(text)
+
+    def test_header_inside_a_multiline_string_is_not_edited(self):
+        text = NAMED.replace('# shared-authorization-policy:end',
+                             'note = """\n[windows]\nsandbox = "fake"\n"""\n# shared-authorization-policy:end')
+        try:
+            new = stage(text)
+        except codex_mxc.StageError:
+            return  # refusing is acceptable; silently changing the string is not
+        self.assertEqual(tomllib.loads(new)['auto_review']['note'], '[windows]\nsandbox = "fake"\n')
+
+    def test_crlf_and_missing_final_newline_are_kept(self):
+        crlf = NAMED.replace('\n', '\r\n')
+        new = stage(crlf)
         self.assertNotIn('\n', new.replace('\r\n', ''))
+        back = codex_mxc.render(new, 'rollback', HOME)
+        self.assertEqual(back, crlf)
+        bare = NAMED.rstrip('\n')
+        self.assertEqual(codex_mxc.render(stage(bare), 'rollback', HOME), bare)
 
-    def test_header_text_inside_a_string_is_not_a_table(self):
-        new = codex_mxc.render(LEGACY_CONFIG, 'stage', HOME)
-        self.assertIn('extra_policy = "# policy [windows]\\nsandbox = nope"', new)
+    def test_unbalanced_markers_and_unparseable_configs_refuse(self):
+        for text in (NAMED + codex_mxc.START + ' {}\n', '[windows\n'):
+            with self.subTest(text=text[-20:]), self.assertRaises(codex_mxc.StageError):
+                stage(text)
 
-    def test_unbalanced_markers_refuse(self):
+
+class RollbackTests(unittest.TestCase):
+    def test_rollback_restores_the_recorded_settings_exactly(self):
+        for text in (NAMED, IMPLIED, 'default_permissions = ":workspace"\n\n[tui]\nx = 1\n'):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(codex_mxc.render(stage(text), 'rollback', HOME), text)
+
+    def test_rollback_refuses_a_home_it_did_not_stage(self):
+        read_only = NAMED.replace(':workspace', ':read-only').replace('elevated', 'unelevated')
         with self.assertRaises(codex_mxc.StageError):
-            codex_mxc.render(LEGACY_CONFIG + codex_mxc.START + '\n', 'stage', HOME)
+            codex_mxc.render(read_only, 'rollback', HOME)
 
-    def test_unparseable_config_refuses(self):
-        with self.assertRaises(codex_mxc.StageError):
-            codex_mxc.render('[windows\n', 'stage', HOME)
+
+class SshDependencyTests(unittest.TestCase):
+    def test_profile_folders_named_by_ssh_config_and_includes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            (profile / '.ssh' / 'conf.d').mkdir(parents=True)
+            (profile / '.ssh' / 'config').write_text(
+                'Host x\n  IdentityFile ~/.keys/id_x\n  UserKnownHostsFile "%d/.known/hosts"\n'
+                'Include conf.d/*\n# IdentityFile ~/.commented/id\nIdentityFile none\n')
+            (profile / '.ssh' / 'conf.d' / 'extra').write_text('CertificateFile=~/certs/c.pub\n')
+            self.assertEqual(codex_mxc.ssh_dependency_children(profile), ['.keys', '.known', '.ssh', 'certs'])
+
+    def test_no_ssh_config_means_no_extra_denies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(codex_mxc.ssh_dependency_children(tmp), [])
 
 
 class RunTests(unittest.TestCase):
+    def make_homes(self, tmp, text=NAMED):
+        for name in ('.codex', '.codex-hub-personal', '.codexbar'):
+            (Path(tmp) / name).mkdir()
+            with open(Path(tmp) / name / 'config.toml', 'w', newline='') as handle:
+                handle.write(text)
+        (Path(tmp) / '.codex-empty').mkdir()
+
+    def run_quiet(self, *args, **kw):
+        with redirect_stdout(io.StringIO()) as out:
+            code = codex_mxc.run(*args, profile_root=HOME, read_roots=[], **kw)
+        return code, out.getvalue()
+
     def test_stage_check_rollback_over_every_codex_home(self):
+        crlf = NAMED.replace('\n', '\r\n')
         with tempfile.TemporaryDirectory() as tmp:
-            for name in ('.codex', '.codex-hub-personal'):
-                (Path(tmp) / name).mkdir()
-                (Path(tmp) / name / 'config.toml').write_text(LEGACY_CONFIG, encoding='utf-8')
-            (Path(tmp) / '.codex-empty').mkdir()
-            (Path(tmp) / '.codexbar').mkdir()
-            (Path(tmp) / '.codexbar' / 'config.toml').write_text(LEGACY_CONFIG, encoding='utf-8')
-            quiet = io.StringIO()
-            everything = ()
-            with redirect_stdout(quiet):
-                self.assertEqual(codex_mxc.run('check', tmp, everything), 1)
-                self.assertEqual(codex_mxc.run('stage', tmp, everything), 0)
-                self.assertEqual(codex_mxc.run('check', tmp, everything), 0)
+            self.make_homes(tmp, crlf)
+            self.assertEqual(self.run_quiet('check', tmp, ())[0], 1)
+            self.assertEqual(self.run_quiet('stage', tmp, ())[0], 0)
+            self.assertEqual(self.run_quiet('check', tmp, ())[0], 0)
             for name in ('.codex', '.codex-hub-personal'):
                 config = Path(tmp) / name / 'config.toml'
                 self.assertEqual(tomllib.loads(config.read_text())['windows']['sandbox'], 'mxc')
-                self.assertEqual(config.with_name('config.toml.pre-mxc').read_text(), LEGACY_CONFIG)
-            self.assertEqual((Path(tmp) / '.codexbar' / 'config.toml').read_text(), LEGACY_CONFIG)
-            with redirect_stdout(quiet):
-                self.assertEqual(codex_mxc.run('rollback', tmp, everything), 0)
-                self.assertEqual(codex_mxc.run('check', tmp, everything), 1)
+                self.assertEqual(config.with_name('config.toml.pre-mxc').read_bytes(), crlf.encode())
+            self.assertEqual((Path(tmp) / '.codexbar' / 'config.toml').read_bytes(), crlf.encode())
+            self.assertEqual(self.run_quiet('rollback', tmp, ())[0], 0)
             for name in ('.codex', '.codex-hub-personal'):
-                config = Path(tmp) / name / 'config.toml'
-                self.assertEqual(tomllib.loads(config.read_text()), tomllib.loads(LEGACY_CONFIG))
+                self.assertEqual((Path(tmp) / name / 'config.toml').read_bytes(), crlf.encode())
+            self.assertEqual(sorted(p.name for p in (Path(tmp) / '.codex').iterdir()),
+                             ['config.toml', 'config.toml.pre-mxc'])
 
-
-    def test_t3_homes_are_skipped_by_default(self):
+    def test_default_run_stages_t3_homes_too(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for name in ('.codex', '.codex-hub-personal'):
-                (Path(tmp) / name).mkdir()
-                (Path(tmp) / name / 'config.toml').write_text(LEGACY_CONFIG, encoding='utf-8')
-            with redirect_stdout(io.StringIO()):
-                self.assertEqual(codex_mxc.main(['stage', '--home', tmp]), 0)
-                self.assertEqual(codex_mxc.main(['check', '--home', tmp]), 0)
-            self.assertEqual((Path(tmp) / '.codex-hub-personal' / 'config.toml').read_text(), LEGACY_CONFIG)
-            staged = tomllib.loads((Path(tmp) / '.codex' / 'config.toml').read_text())
-            self.assertEqual(staged['windows']['sandbox'], 'mxc')
+            self.make_homes(tmp)
+            self.assertEqual(self.run_quiet('stage', tmp)[0], 0)
+            parsed = tomllib.loads((Path(tmp) / '.codex-hub-personal' / 'config.toml').read_text())
+            self.assertEqual(parsed['windows']['sandbox'], 'mxc')
+
+    def test_one_bad_home_does_not_stop_the_others(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make_homes(tmp)
+            (Path(tmp) / '.codex' / 'config.toml').write_text('windows = { sandbox = "elevated" }\n')
+            code, out = self.run_quiet('stage', tmp, ())
+            self.assertEqual(code, 1)
+            self.assertIn('.codex:', out)
+            parsed = tomllib.loads((Path(tmp) / '.codex-hub-personal' / 'config.toml').read_text())
+            self.assertEqual(parsed['windows']['sandbox'], 'mxc')
+
+    def test_rollback_leaves_unstaged_homes_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make_homes(tmp)
+            code, _ = self.run_quiet('rollback', tmp, ())
+            self.assertEqual(code, 1)
+            self.assertEqual((Path(tmp) / '.codex' / 'config.toml').read_text(), NAMED)
 
 
 if __name__ == '__main__':
