@@ -246,6 +246,15 @@ class SshDependencyTests(unittest.TestCase):
             (real / '.ssh' / 'config').write_text(f'IdentityFile {alias}/.keys/not-created-yet\n')
             self.assertEqual(codex_mxc.ssh_dependency_children(alias), ['.keys', '.ssh'])
 
+    def test_a_child_linked_outside_the_profile_keeps_its_deny(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile, outside = Path(tmp) / 'profile', Path(tmp) / 'outside'
+            (profile / '.ssh').mkdir(parents=True)
+            outside.mkdir()
+            (profile / '.keys').symlink_to(outside, target_is_directory=True)
+            (profile / '.ssh' / 'config').write_text('IdentityFile ~/.keys/not-created-yet\n')
+            self.assertEqual(codex_mxc.ssh_dependency_children(profile), ['.keys', '.ssh'])
+
     def test_no_ssh_config_means_only_the_ssh_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(codex_mxc.ssh_dependency_children(tmp), ['.ssh'])

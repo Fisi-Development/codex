@@ -235,15 +235,19 @@ def ssh_dependency_children(profile):
             path = path.parent
         return Path(os.path.realpath(path)).joinpath(*reversed(missing))
 
-    profile = canonical(profile)
+    # Take the profile child from the spelled path and from the resolved one and keep
+    # both: a child that is itself a link out of the profile still gets its deny.
+    profiles = {Path(os.path.normpath(profile)), canonical(profile)}
     children = set()
     for path in found:
-        try:
-            relative = canonical(path).relative_to(profile)
-        except ValueError:
-            continue
-        if relative.parts:
-            children.add(relative.parts[0])
+        for spelled in {Path(os.path.normpath(path)), canonical(path)}:
+            for root in profiles:
+                try:
+                    relative = spelled.relative_to(root)
+                except ValueError:
+                    continue
+                if relative.parts:
+                    children.add(relative.parts[0])
     return sorted(children, key=str.lower)
 
 
