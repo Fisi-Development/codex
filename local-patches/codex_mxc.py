@@ -58,6 +58,7 @@ EXCLUSIONS = ('.ssh', '.tsh', '.brev', '.gnupg', '.aws', '.azure', '.kube',
 # the denies either: `[permissions.filesystem] deny_read` rejects full access,
 # T3's default mode. These homes stay on the legacy backend until T3 sends the
 # configured profile; `--all` stages them anyway.
+DONE = {'stage': 'staged', 'rollback': 'rolled back'}
 DEFAULT_SKIP = ('.codex-hub-*',)
 HEADER = re.compile(r'^\s*\[\[?\s*(?P<key>[^\]]+?)\s*\]\]?\s*(#.*)?$')
 
@@ -270,13 +271,13 @@ def run(mode, home, skip=DEFAULT_SKIP):
                 continue
             new = render(text, mode, home, read_roots)
             if new == text:
-                print(f'{label}: already {mode}d')
+                print(f'{label}: already {DONE[mode]}')
                 continue
             backup = config.with_name('config.toml.pre-mxc')
             if mode == 'stage' and not backup.exists():
                 backup.write_text(text, encoding='utf-8', newline='')
             write_atomic(config, new, before)
-            print(f'{label}: {mode}d')
+            print(f'{label}: {DONE[mode]}')
         except StageError as error:
             print(f'{label}: {error}')
             failed += 1
