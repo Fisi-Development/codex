@@ -20,7 +20,8 @@ enumerated volumes implicitly, so without it a T3 worktree cannot read its main
 checkout's .git on another such volume. Run `stage` again after adding one;
 `check` reports the home as not staged until then.
 
-For each Codex home (~/.codex and every ~/.codex-* holding a config.toml),
+For each Codex home (~/.codex and every ~/.codex-* holding a config.toml,
+except T3 Code's ~/.codex-hub-* homes unless --all; see DEFAULT_SKIP),
 `stage` sets:
   default_permissions = "workspace-mxc"
   [windows] sandbox   = "mxc"
@@ -34,6 +35,7 @@ the block; the patched build stays installed for that.
 Usage: python codex_mxc.py stage|check|rollback [--home DIR]
 """
 import argparse
+import fnmatch
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -49,6 +51,14 @@ STAGED = {'default_permissions': PROFILE, 'sandbox': 'mxc'}
 # codex-rs/windows-sandbox-rs/src/setup.rs USERPROFILE_ROOT_EXCLUSIONS (rust-v0.174.0).
 EXCLUSIONS = ('.ssh', '.tsh', '.brev', '.gnupg', '.aws', '.azure', '.kube',
               '.docker', '.config', '.npm', '.pki', '.terraform.d')
+# T3 Code's Codex homes. T3 sends each sandboxed turn a legacy `workspace-write`
+# policy, which replaces default_permissions, so the profile's credential denies
+# and volume read grants never reach those turns (checked 4 Dec 2026 on T3
+# 0.1.14-nightly.20261204 with Codex 0.174.0). Managed requirements cannot carry
+# the denies either: `[permissions.filesystem] deny_read` rejects full access,
+# T3's default mode. These homes stay on the legacy backend until T3 sends the
+# configured profile; `--all` stages them anyway.
+DEFAULT_SKIP = ('.codex-hub-*',)
 HEADER = re.compile(r'^\s*\[\[?\s*(?P<key>[^\]]+?)\s*\]\]?\s*(#.*)?$')
 
 
@@ -237,8 +247,9 @@ def write_atomic(config, text, before):
     os.replace(temp, config)
 
 
-def run(mode, home):
-    homes = codex_homes(home)
+def run(mode, home, skip=DEFAULT_SKIP):
+    homes = [path for path in codex_homes(home)
+             if not any(fnmatch.fnmatch(path.name, pattern) for pattern in skip)]
     if not homes:
         print(f'no Codex homes under {home}')
         return 1
@@ -276,8 +287,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('mode', choices=('stage', 'check', 'rollback'))
     parser.add_argument('--home', default=str(Path.home()))
+    parser.add_argument('--all', action='store_true',
+                        help=f'include the homes skipped by default ({", ".join(DEFAULT_SKIP)})')
     args = parser.parse_args(argv)
-    return run(args.mode, args.home)
+    return run(args.mode, args.home, () if args.all else DEFAULT_SKIP)
 
 
 if __name__ == '__main__':

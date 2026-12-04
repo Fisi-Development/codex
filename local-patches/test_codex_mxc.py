@@ -114,21 +114,35 @@ class RunTests(unittest.TestCase):
             (Path(tmp) / '.codexbar').mkdir()
             (Path(tmp) / '.codexbar' / 'config.toml').write_text(LEGACY_CONFIG, encoding='utf-8')
             quiet = io.StringIO()
+            everything = ()
             with redirect_stdout(quiet):
-                self.assertEqual(codex_mxc.run('check', tmp), 1)
-                self.assertEqual(codex_mxc.run('stage', tmp), 0)
-                self.assertEqual(codex_mxc.run('check', tmp), 0)
+                self.assertEqual(codex_mxc.run('check', tmp, everything), 1)
+                self.assertEqual(codex_mxc.run('stage', tmp, everything), 0)
+                self.assertEqual(codex_mxc.run('check', tmp, everything), 0)
             for name in ('.codex', '.codex-hub-personal'):
                 config = Path(tmp) / name / 'config.toml'
                 self.assertEqual(tomllib.loads(config.read_text())['windows']['sandbox'], 'mxc')
                 self.assertEqual(config.with_name('config.toml.pre-mxc').read_text(), LEGACY_CONFIG)
             self.assertEqual((Path(tmp) / '.codexbar' / 'config.toml').read_text(), LEGACY_CONFIG)
             with redirect_stdout(quiet):
-                self.assertEqual(codex_mxc.run('rollback', tmp), 0)
-                self.assertEqual(codex_mxc.run('check', tmp), 1)
+                self.assertEqual(codex_mxc.run('rollback', tmp, everything), 0)
+                self.assertEqual(codex_mxc.run('check', tmp, everything), 1)
             for name in ('.codex', '.codex-hub-personal'):
                 config = Path(tmp) / name / 'config.toml'
                 self.assertEqual(tomllib.loads(config.read_text()), tomllib.loads(LEGACY_CONFIG))
+
+
+    def test_t3_homes_are_skipped_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ('.codex', '.codex-hub-personal'):
+                (Path(tmp) / name).mkdir()
+                (Path(tmp) / name / 'config.toml').write_text(LEGACY_CONFIG, encoding='utf-8')
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(codex_mxc.main(['stage', '--home', tmp]), 0)
+                self.assertEqual(codex_mxc.main(['check', '--home', tmp]), 0)
+            self.assertEqual((Path(tmp) / '.codex-hub-personal' / 'config.toml').read_text(), LEGACY_CONFIG)
+            staged = tomllib.loads((Path(tmp) / '.codex' / 'config.toml').read_text())
+            self.assertEqual(staged['windows']['sandbox'], 'mxc')
 
 
 if __name__ == '__main__':
