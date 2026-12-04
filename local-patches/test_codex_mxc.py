@@ -103,12 +103,12 @@ class StageTests(unittest.TestCase):
         self.assertEqual(len(fs), 13)
 
     def test_mount_folders_get_read_grants_unless_denied(self):
-        roots = [HOME + r'\git', HOME + r'\.t3\worktrees', HOME + r'\.ssh\mounted']
+        roots = [HOME + r'\git', HOME + r'\.t3\worktrees', HOME + r'\.ssh\mounted', HOME + r'\.ssh-data',
+                 r'D:\archive', HOME + r'\AppData\Local\mount', r'C:\Users\someone2\git']
         new = stage(NAMED, read_roots=roots)
         fs = profile_of(new)['filesystem']
-        self.assertEqual(fs[HOME + r'\git'], 'read')
-        self.assertEqual(fs[HOME + r'\.t3\worktrees'], 'read')
-        self.assertNotIn(HOME + r'\.ssh\mounted', fs)
+        reads = sorted(k for k, v in fs.items() if v == 'read')
+        self.assertEqual(reads, sorted([HOME + r'\git', HOME + r'\.t3\worktrees', HOME + r'\.ssh-data']))
         self.assertEqual(stage(new, read_roots=roots), new)
         self.assertNotEqual(stage(new, read_roots=roots + [HOME + r'\src']), new)
 
@@ -119,11 +119,30 @@ class StageTests(unittest.TestCase):
         with self.assertRaises(codex_mxc.StageError):
             stage(NAMED, denies=[r'C:\Users\someone\.k?ys'])
 
-    def test_config_without_windows_table_gets_one(self):
-        config = 'default_permissions = ":workspace"\n\n[tui]\nx = 1\n'
-        parsed = tomllib.loads(stage(config))
-        self.assertEqual(parsed['windows'], {'sandbox': 'mxc'})
-        self.assertEqual(parsed['tui'], {'x': 1})
+    def test_a_home_without_the_legacy_sandbox_is_refused(self):
+        # Codex downgrades workspace-write to read-only without a legacy Windows sandbox.
+        for text in ('default_permissions = ":workspace"\n\n[tui]\nx = 1\n',
+                     IMPLIED.replace('[windows]\nsandbox = "unelevated"\n', ''),
+                     NAMED.replace('sandbox = "elevated"', 'sandbox = "mxc"')):
+            with self.subTest(text=text[:40]), self.assertRaises(codex_mxc.StageError):
+                stage(text)
+
+    def test_mixed_line_endings_are_refused(self):
+        with self.assertRaises(codex_mxc.StageError):
+            stage(NAMED.replace('[windows]\n', '[windows]\r\n'))
+
+    def test_restage_keeps_explicit_denies(self):
+        once = stage(NAMED, denies=[HOME + r'\private'])
+        again = stage(once, read_roots=[HOME + r'\git'])
+        fs = profile_of(again)['filesystem']
+        self.assertEqual(fs[HOME + r'\private'], 'deny')
+        self.assertEqual(fs[HOME + r'\git'], 'read')
+        self.assertEqual(codex_mxc.render(again, 'rollback', HOME), NAMED)
+
+    def test_derived_denies_are_not_recorded(self):
+        once = stage(NAMED, extra_denies=[HOME + r'\.keys'])
+        self.assertEqual(profile_of(once)['filesystem'][HOME + r'\.keys'], 'deny')
+        self.assertNotIn(HOME + r'\.keys', profile_of(stage(once))['filesystem'])
 
     def test_unusual_windows_tables_are_refused_not_crashed(self):
         for text in (
@@ -161,7 +180,7 @@ class StageTests(unittest.TestCase):
 
 class RollbackTests(unittest.TestCase):
     def test_rollback_restores_the_recorded_settings_exactly(self):
-        for text in (NAMED, IMPLIED, 'default_permissions = ":workspace"\n\n[tui]\nx = 1\n'):
+        for text in (NAMED, IMPLIED, 'default_permissions = ":workspace"\n\n[windows]\nsandbox = "unelevated"\n'):
             with self.subTest(text=text[:40]):
                 self.assertEqual(codex_mxc.render(stage(text), 'rollback', HOME), text)
 
@@ -182,9 +201,19 @@ class SshDependencyTests(unittest.TestCase):
             (profile / '.ssh' / 'conf.d' / 'extra').write_text('CertificateFile=~/certs/c.pub\n')
             self.assertEqual(codex_mxc.ssh_dependency_children(profile), ['.keys', '.known', '.ssh', 'certs'])
 
-    def test_no_ssh_config_means_no_extra_denies(self):
+    def test_quoted_and_home_variable_paths_like_upstream(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(codex_mxc.ssh_dependency_children(tmp), [])
+            profile = Path(tmp)
+            (profile / '.ssh').mkdir()
+            (profile / '.ssh' / 'config').write_text(
+                "Host d\n  IdentityFile '~/.quoted/quoted key'\n  UserKnownHostsFile ${HOME}/ssh-keys/known\n"
+                "  IdentityAgent=%d/.agent/socket\n  ControlPath ~/.control/%h-%p # trailing comment\n")
+            self.assertEqual(codex_mxc.ssh_dependency_children(profile),
+                             ['.agent', '.control', '.quoted', '.ssh', 'ssh-keys'])
+
+    def test_no_ssh_config_means_only_the_ssh_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(codex_mxc.ssh_dependency_children(tmp), ['.ssh'])
 
 
 class RunTests(unittest.TestCase):
@@ -234,6 +263,17 @@ class RunTests(unittest.TestCase):
             self.assertIn('.codex:', out)
             parsed = tomllib.loads((Path(tmp) / '.codex-hub-personal' / 'config.toml').read_text())
             self.assertEqual(parsed['windows']['sandbox'], 'mxc')
+
+    def test_backup_is_refreshed_while_unstaged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make_homes(tmp)
+            backup = Path(tmp) / '.codex' / 'config.toml.pre-mxc'
+            backup.write_text('stale = true\n')
+            self.assertEqual(self.run_quiet('stage', tmp)[0], 0)
+            self.assertEqual(backup.read_text(), NAMED)
+            backup_after = backup.read_text()
+            self.assertEqual(self.run_quiet('stage', tmp)[0], 0)  # restage keeps the original backup
+            self.assertEqual(backup.read_text(), backup_after)
 
     def test_rollback_leaves_unstaged_homes_alone(self):
         with tempfile.TemporaryDirectory() as tmp:

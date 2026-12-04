@@ -14,13 +14,15 @@ parity with a named permission profile, `workspace-mxc`, that extends the
 built-in `:workspace` profile and denies what the legacy backend excluded
 (codex-rs/windows-sandbox-rs/src/setup.rs, rust-v0.174.0): the profile folders
 in USERPROFILE_ROOT_EXCLUSIONS, and each profile folder that ~/.ssh/config
-(with its Includes) names in a path directive. `--deny PATH` adds more.
+(with its Includes) names in a path directive. `--deny PATH` adds more; the
+block records those, so a later plain `stage` keeps them.
 
 MXC reads only drive-letter volumes implicitly (mxc-sandbox windows.rs,
 GetLogicalDrives). A volume mounted on a folder alone, such as a Dev Drive at
 ~/git, is unreadable outside the command's writable roots, so a worktree on one
 such volume cannot read its main checkout's .git on another. The profile grants
-read on every folder mount point the volume API reports. Run `stage` again
+read on the folder mount points the volume API reports inside the user profile,
+leaving out AppData and anything denied. Run `stage` again
 after mounting one; `check` reports the home as not staged until then.
 
 Network and filesystem stay as they were: the profile is offered only for a home
@@ -28,7 +30,9 @@ whose effective selection it reproduces, the built-in workspace profile, either
 named (`default_permissions = ":workspace"`, network restricted) or implied by
 `sandbox_mode = "workspace-write"` (network from
 `[sandbox_workspace_write].network_access`, with no extra writable roots or tmp
-exclusions). Anything else is refused, as is `[windows] allow_mxc = false`.
+exclusions), and only on the legacy Windows sandbox (without it Codex downgrades
+workspace-write to read-only). Anything else is refused, as is
+`[windows] allow_mxc = false` or a file mixing CRLF and LF.
 
 For each Codex home (~/.codex and every ~/.codex-* holding a config.toml), `stage`
 sets `default_permissions = "workspace-mxc"` and `[windows] sandbox = "mxc"`
@@ -94,6 +98,13 @@ def exact_path(value):
     return str(path)
 
 
+def inside(path, folder):
+    """Whether `path` is `folder` or below it, compared by path component, case-insensitively."""
+    path = [part.lower() for part in PureWindowsPath(path).parts]
+    folder = [part.lower() for part in PureWindowsPath(folder).parts]
+    return path[:len(folder)] == folder
+
+
 def volume_mount_folders():
     """Folder mount points of every local volume (not drive letters), via the Win32 volume API."""
     import ctypes
@@ -125,29 +136,62 @@ def volume_mount_folders():
     return sorted(folders)
 
 
+# _ssh_words, _ssh_args and _profile_path port words, directive and
+# profile_path_arg from ssh_config_dependencies.rs (rust-v0.174.0) line for line.
+def _ssh_words(line):
+    out, word, quote, i = [], '', None, 0
+    while i < len(line):
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < len(line) else None
+        if ch == '#' and quote is None:
+            break
+        if ch in '\'"' and quote == ch:
+            quote = None
+        elif ch in '\'"' and quote is None:
+            quote = ch
+        elif ch == '\\':
+            if nxt is not None and (nxt in '\'"\\' or (quote is None and nxt == ' ')):
+                word += nxt
+                i += 1
+            else:
+                word += ch
+        elif ch.isspace() and quote is None:
+            if word:
+                out.append(word)
+                word = ''
+        else:
+            word += ch
+        i += 1
+    if word:
+        out.append(word)
+    return out
+
+
 def _ssh_args(line):
-    line = line.strip()
-    if not line or line.startswith('#'):
+    words = _ssh_words(line)
+    if not words:
         return None, []
-    match = re.match(r'(\S+?)\s*(?:=\s*|\s+)(.*)$', line)
-    if not match:
-        return None, []
-    args = re.findall(r'"([^"]*)"|(\S+)', match.group(2))
-    return match.group(1).lower(), [quoted or bare for quoted, bare in args]
+    key, sep, value = words[0].partition('=')
+    if sep and key:
+        return key.lower(), ([value] if value else []) + words[1:]
+    args = words[1:]
+    if args and args[0].startswith('='):
+        args[0] = args[0][1:]
+    return words[0].lower(), [arg for arg in args if arg]
 
 
 def _profile_path(arg, profile, base=None):
     if arg.lower() == 'none':
         return None
-    arg = arg.replace('%d', str(profile))
-    if arg == '~' or arg.startswith(('~/', '~\\')):
-        arg = str(profile) + arg[1:]
+    if arg in ('~', '%d', '${HOME}'):
+        return Path(profile)
+    for prefix in ('~/', '~\\', '%d/', '%d\\', '${HOME}/', '${HOME}\\'):
+        if arg.startswith(prefix):
+            return Path(profile) / arg[len(prefix):]
     path = Path(arg)
-    if not path.is_absolute():
-        if base is None:
-            return None
-        path = base / path
-    return path
+    if path.is_absolute():
+        return path
+    return base / path if base is not None else None
 
 
 def ssh_dependency_children(profile):
@@ -179,6 +223,7 @@ def ssh_dependency_children(profile):
                     if path is not None:
                         found.add(path)
 
+    found.add(ssh / 'config')  # upstream always lists ~/.ssh/config itself
     visit(ssh / 'config', 0)
     children = set()
     for path in found:
@@ -199,7 +244,8 @@ def profile_block(original, profile_root, network, denies=(), read_roots=()):
             seen.add(path.lower())
             deny_paths.append(path)
     reads = [exact_path(p) for p in read_roots
-             if not any(exact_path(p).lower().startswith(d.lower()) for d in deny_paths)]
+             if inside(p, root) and not inside(p, root / 'AppData')
+             and not any(inside(p, d) for d in deny_paths)]
     lines = [
         f'{START} {json.dumps(original, sort_keys=True)} (codex-repatch local-patches/codex_mxc.py; edits here are replaced)',
         f'[permissions.{PROFILE}]',
@@ -224,7 +270,8 @@ def split_block(lines):
         raise StageError('codex-mxc markers are unbalanced')
     match = re.match(re.escape(START) + r' (\{.*?\})', lines[starts[0]])
     if not match:
-        raise StageError('codex-mxc start line does not record the original settings')
+        raise StageError('codex-mxc block from an older codex_mxc.py records no original settings; '
+                         'restore config.toml.pre-mxc by hand, then stage again')
     original = json.loads(match.group(1))
     begin = starts[0] - 1 if starts[0] > 0 and not lines[starts[0] - 1].strip() else starts[0]
     return lines[:begin] + lines[ends[0] + 1:], original
@@ -265,12 +312,21 @@ def settings(parsed):
     }
 
 
-def network_for(parsed):
-    """Network access of the selection the profile replaces; StageError when it cannot reproduce it."""
+def network_for(parsed, original):
+    """Network access of the selection the profile replaces; StageError when it cannot reproduce it.
+
+    `parsed` is the config without the managed block; `original` holds the replaced
+    default_permissions and [windows] sandbox.
+    """
     windows = parsed.get('windows')
     if isinstance(windows, dict) and windows.get('allow_mxc') is False:
         raise StageError('[windows] allow_mxc = false forbids MXC')
-    selection = parsed.get('default_permissions')
+    if original.get('sandbox') not in ('elevated', 'unelevated'):
+        # Without a legacy Windows sandbox Codex downgrades workspace-write to read-only
+        # (config_toml.rs effective_sandbox_mode); the profile would widen it.
+        raise StageError(f'[windows] sandbox={original.get("sandbox")!r}: only a home on the legacy '
+                         'sandbox (elevated or unelevated) is migrated')
+    selection = original.get('default_permissions')
     if selection == ':workspace':
         return False  # named built-in profile: [sandbox_workspace_write] does not apply
     if selection is None and parsed.get('sandbox_mode') == 'workspace-write':
@@ -280,6 +336,13 @@ def network_for(parsed):
         return bool(legacy.get('network_access', False))
     raise StageError(f'default_permissions={selection!r}, sandbox_mode={parsed.get("sandbox_mode")!r}: '
                      'only the built-in workspace selection is migrated')
+
+
+def without_empty_windows(parsed):
+    if parsed.get('windows') == {}:
+        parsed = dict(parsed)
+        parsed.pop('windows')
+    return parsed
 
 
 def expected_after(old, target, with_profile):
@@ -310,8 +373,12 @@ def expected_after(old, target, with_profile):
     return new
 
 
-def render(text, mode, profile_root, denies=(), read_roots=()):
-    """The config text after `mode` ('stage' or 'rollback'); StageError when it cannot be done safely."""
+def render(text, mode, profile_root, denies=(), read_roots=(), extra_denies=()):
+    """The config text after `mode` ('stage' or 'rollback'); StageError when it cannot be done safely.
+
+    `denies` are explicit --deny paths, recorded in the block so a later stage keeps them;
+    `extra_denies` are derived each run (ssh-config dependencies) and not recorded.
+    """
     if text.startswith('\ufeff'):
         raise StageError('config.toml starts with a byte order mark; left unchanged')
     try:
@@ -320,8 +387,14 @@ def render(text, mode, profile_root, denies=(), read_roots=()):
         raise StageError(f'config.toml does not parse ({error})') from None
     if 'windows' in old and not isinstance(old['windows'], dict):
         raise StageError('windows is not a table')
+    if '\r\n' in text and re.search(r'(?<!\r)\n', text):
+        raise StageError('config.toml mixes CRLF and LF line endings; left unchanged')
     newline = '\r\n' if '\r\n' in text else '\n'
     lines, original = split_block(text.split(newline))
+    try:
+        rest = tomllib.loads(newline.join(lines))  # the config without the managed block
+    except tomllib.TOMLDecodeError as error:
+        raise StageError(f'config.toml without the codex-mxc block does not parse ({error})') from None
     if mode == 'rollback':
         if original is None:
             raise StageError('not staged by codex_mxc.py; left unchanged')
@@ -329,25 +402,18 @@ def render(text, mode, profile_root, denies=(), read_roots=()):
                   'sandbox': original.get('sandbox')}
     else:
         if original is None:
-            original = settings(old)
-            network = network_for(old)
-        else:
-            replaced = dict(old)
-            for key, value in (('default_permissions', original.get('default_permissions')),
-                               ('sandbox_mode', old.get('sandbox_mode'))):
-                if value is None:
-                    replaced.pop(key, None)
-                else:
-                    replaced[key] = value
-            network = network_for(replaced)
+            original = settings(rest)
+        original = {**original, 'deny': sorted(set(original.get('deny', [])) | {exact_path(d) for d in denies})}
+        network = network_for(rest, original)
         target = STAGED
     lines = set_top_level(lines, 'default_permissions', target['default_permissions'])
     lines, has_windows = set_windows_sandbox(lines, target['sandbox'])
-    if mode == 'stage' and 'windows' in old and not has_windows:
+    if 'windows' in rest and not has_windows:
         raise StageError('[windows] is not a plain table header in config.toml; left unchanged')
     block = []
     if mode == 'stage':
-        block = profile_block(original, profile_root, network, denies, read_roots)
+        block = profile_block(original, profile_root, network,
+                              list(extra_denies) + original['deny'], read_roots)
         if not has_windows:
             block = block[:-1] + ['', '[windows]', f'sandbox = "{target["sandbox"]}"', END]
     if block:
@@ -361,12 +427,8 @@ def render(text, mode, profile_root, denies=(), read_roots=()):
     except tomllib.TOMLDecodeError as error:
         raise StageError(f'rewrite would not parse ({error}); left unchanged') from None
     profile = parsed.get('permissions', {}).get(PROFILE) if mode == 'stage' else None
-    expected = expected_after(old, target, profile)
-    if mode == 'rollback' and not has_windows:
-        expected.get('windows', {}).pop('sandbox', None)
-        if expected.get('windows') == {}:
-            expected.pop('windows')
-    if parsed != expected:
+    expected = expected_after(rest, target, profile)
+    if without_empty_windows(parsed) != without_empty_windows(expected):
         raise StageError('rewrite changed settings outside the managed ones; left unchanged')
     return result
 
@@ -412,8 +474,8 @@ def run(mode, home, skip=DEFAULT_SKIP, denies=(), profile_root=None, read_roots=
     try:
         if read_roots is None:
             read_roots = volume_mount_folders() if os.name == 'nt' else []
-        denies = [str(PureWindowsPath(profile_root) / child)
-                  for child in ssh_dependency_children(profile_root)] + list(denies)
+        derived = [str(PureWindowsPath(profile_root) / child)
+                   for child in ssh_dependency_children(profile_root)]
     except Exception as error:  # noqa: BLE001 - report and stop rather than stage partial denies
         print(f'cannot list mount points or ssh config dependencies: {error}')
         return 1
@@ -426,18 +488,18 @@ def run(mode, home, skip=DEFAULT_SKIP, denies=(), profile_root=None, read_roots=
             text = read_exact(config)
             if mode == 'check':
                 current = settings(tomllib.loads(text))
-                staged = render(text, 'stage', profile_root, denies, read_roots) == text
+                staged = render(text, 'stage', profile_root, denies, read_roots, derived) == text
                 print(f'{label}: {"on MXC" if staged else "not staged"} '
                       f'(default_permissions={current["default_permissions"]}, sandbox={current["sandbox"]})')
                 failed += not staged
                 continue
-            new = render(text, mode, profile_root, denies, read_roots)
+            new = render(text, mode, profile_root, denies, read_roots, derived)
             if new == text:
                 print(f'{label}: already {DONE[mode]}')
                 continue
             backup = config.with_name('config.toml.pre-mxc')
-            if mode == 'stage' and not backup.exists():
-                write_atomic(backup, text)
+            if mode == 'stage' and START not in text:
+                write_atomic(backup, text)  # refreshed while unstaged, so it is the latest original
             write_atomic(config, new, before)
             print(f'{label}: {DONE[mode]}')
         except Exception as error:  # noqa: BLE001 - one home's failure must not stop the others
