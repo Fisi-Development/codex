@@ -226,8 +226,14 @@ def ssh_dependency_children(profile):
     found.add(ssh / 'config')  # upstream always lists ~/.ssh/config itself
     visit(ssh / 'config', 0)
     def canonical(path):
+        # Resolve the deepest existing ancestor, so a dependency that does not exist yet
+        # still compares through the same junctions as the profile.
         path = Path(os.path.normpath(path))
-        return Path(os.path.realpath(path)) if path.exists() else path
+        missing = []
+        while not path.exists() and path.parent != path:
+            missing.append(path.name)
+            path = path.parent
+        return Path(os.path.realpath(path)).joinpath(*reversed(missing))
 
     profile = canonical(profile)
     children = set()
@@ -265,6 +271,20 @@ def profile_block(original, profile_root, network, denies=(), read_roots=()):
     return lines
 
 
+def block_is_ours(block):
+    """Whether the parsed text between the markers has exactly the shape profile_block writes."""
+    windows = block.get('windows', {'sandbox': 'mxc'})
+    profile = block.get('permissions', {}).get(PROFILE)
+    return (set(block) <= {'permissions', 'windows'} and set(block.get('permissions', {})) == {PROFILE}
+            and windows == {'sandbox': 'mxc'} and isinstance(profile, dict)
+            and set(profile) == {'description', 'extends', 'filesystem', 'network'}
+            and isinstance(profile['description'], str) and profile['extends'] == ':workspace'
+            and isinstance(profile['filesystem'], dict)
+            and all(isinstance(v, str) and v in ('deny', 'read') for v in profile['filesystem'].values())
+            and isinstance(profile['network'], dict) and set(profile['network']) == {'enabled'}
+            and isinstance(profile['network']['enabled'], bool))
+
+
 def split_block(lines):
     """Lines without the managed block (and the blank line before it), and its recorded original."""
     starts = [i for i, line in enumerate(lines) if line.startswith(START)]
@@ -284,11 +304,9 @@ def split_block(lines):
         raise StageError(f'codex-mxc block does not parse on its own ({error}); left unchanged') from None
     # Only what this script writes may sit between the markers: anything else means a
     # marker moved, and removing the block would delete the user's settings.
-    windows = block.get('windows', {})
-    if (set(block) - {'permissions', 'windows'} or set(block.get('permissions', {})) != {PROFILE}
-            or set(windows) - {'sandbox'}):
+    if not block_is_ours(block):
         raise StageError('codex-mxc block holds settings this script did not write; left unchanged')
-    filesystem = block['permissions'][PROFILE].get('filesystem', {})
+    filesystem = block['permissions'][PROFILE]['filesystem']
     kept = sorted(path for path, access in filesystem.items() if access == 'deny')
     original = {**original, 'deny': sorted(set(original.get('deny', [])) | set(kept))}
     begin = starts[0] - 1 if starts[0] > 0 and not lines[starts[0] - 1].strip() else starts[0]

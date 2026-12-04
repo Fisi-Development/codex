@@ -150,10 +150,13 @@ class StageTests(unittest.TestCase):
 
     def test_a_moved_end_marker_is_refused_not_deleting_settings(self):
         staged = stage(NAMED)
-        moved = staged.replace(codex_mxc.END + '\n', '') + '\n[tui]\nx = 1\n' + codex_mxc.END + '\n'
-        for mode in ('stage', 'rollback'):
-            with self.subTest(mode=mode), self.assertRaises(codex_mxc.StageError):
-                codex_mxc.render(moved, mode, HOME)
+        for extra in ('[tui]\nx = 1\n',
+                      '[permissions.workspace-mxc.workspace_roots]\n"C:\\\\w" = true\n',
+                      '[permissions.workspace-mxc.network.domains]\n"x.example" = "allow"\n'):
+            moved = staged.replace(codex_mxc.END + '\n', '') + '\n' + extra + codex_mxc.END + '\n'
+            for mode in ('stage', 'rollback'):
+                with self.subTest(extra=extra[:30], mode=mode), self.assertRaises(codex_mxc.StageError):
+                    codex_mxc.render(moved, mode, HOME)
 
     def test_the_profile_folder_itself_is_never_granted(self):
         fs = profile_of(stage(NAMED, read_roots=[HOME, HOME + r'\git']))['filesystem']
@@ -234,6 +237,15 @@ class SshDependencyTests(unittest.TestCase):
             (profile / '.ssh' / 'config').write_text('IdentityFile "${HOME}/.ssh/../.keys/example"\n')
             self.assertEqual(codex_mxc.ssh_dependency_children(profile), ['.keys', '.ssh'])
 
+    def test_missing_dependency_through_a_linked_profile_is_still_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / 'real'
+            (real / '.ssh').mkdir(parents=True)
+            alias = Path(tmp) / 'alias'
+            alias.symlink_to(real, target_is_directory=True)
+            (real / '.ssh' / 'config').write_text(f'IdentityFile {alias}/.keys/not-created-yet\n')
+            self.assertEqual(codex_mxc.ssh_dependency_children(alias), ['.keys', '.ssh'])
+
     def test_no_ssh_config_means_only_the_ssh_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(codex_mxc.ssh_dependency_children(tmp), ['.ssh'])
@@ -300,7 +312,7 @@ class RunTests(unittest.TestCase):
 
     def test_a_marker_inside_a_comment_still_gets_a_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
-            text = NAMED.replace('model = "gpt"', 'model = "gpt"  # see codex-mxc:start notes')
+            text = NAMED.replace('model = "gpt"', 'model = "gpt"  # see ' + codex_mxc.START + ' notes')
             self.make_homes(tmp, text)
             self.assertEqual(self.run_quiet('stage', tmp)[0], 0)
             self.assertEqual((Path(tmp) / '.codex' / 'config.toml.pre-mxc').read_text(), text)
