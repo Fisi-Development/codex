@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Run this host's Codex homes on upstream's MXC Windows sandbox.
+
+The patched legacy backend (windows.sandbox = "elevated") enforces policy by
+writing persistent ACEs for path-derived capability SIDs onto the real
+filesystem and reconciling them through mutable registries. Every fix to it
+turned up the next defect in the same machinery (bosun area rethink
+codex-repatch/hot-area-rethink-owed). Upstream's MXC backend enforces a
+per-process OS policy instead: no ACE writes, no cap_sid, no deny-read state.
+
+MXC's workspace profile reads volume-wide, while the legacy backend never
+granted reads of credential folders in the user profile. `stage` keeps that
+parity with a named permission profile, `workspace-mxc`, that extends the
+built-in `:workspace` profile and denies the legacy backend's exclusion list
+(USERPROFILE_ROOT_EXCLUSIONS in codex-rs/windows-sandbox-rs/src/setup.rs).
+
+For each Codex home (~/.codex and every ~/.codex-* holding a config.toml),
+`stage` sets:
+  default_permissions = "workspace-mxc"
+  [windows] sandbox   = "mxc"
+and writes the profile between `# codex-mxc:start` and `# codex-mxc:end`.
+Everything else in the file is kept byte for byte; the result must parse and
+differ from the old file in those settings alone, or nothing is written.
+`check` reports homes not staged (exit 1). `rollback` restores the legacy
+settings (default_permissions = ":workspace", sandbox = "elevated") and removes
+the block; the patched build stays installed for that.
+
+Usage: python codex_mxc.py stage|check|rollback [--home DIR]
+"""
+import argparse
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import sys
+import tempfile
+import tomllib
+
+PROFILE = 'workspace-mxc'
+START = '# codex-mxc:start'
+END = '# codex-mxc:end'
+LEGACY = {'default_permissions': ':workspace', 'sandbox': 'elevated'}
+STAGED = {'default_permissions': PROFILE, 'sandbox': 'mxc'}
+# codex-rs/windows-sandbox-rs/src/setup.rs USERPROFILE_ROOT_EXCLUSIONS (rust-v0.174.0).
+EXCLUSIONS = ('.ssh', '.tsh', '.brev', '.gnupg', '.aws', '.azure', '.kube',
+              '.docker', '.config', '.npm', '.pki', '.terraform.d')
+HEADER = re.compile(r'^\s*\[\[?\s*(?P<key>[^\]]+?)\s*\]\]?\s*(#.*)?$')
+
+
+class StageError(Exception):
+    pass
+
+
+def toml_literal(value):
+    if "'" in value or '\n' in value:
+        raise StageError(f'path cannot be a TOML literal string: {value!r}')
+    return f"'{value}'"
+
+
+def profile_block(profile_root, network):
+    root = PureWindowsPath(profile_root)
+    lines = [
+        f'{START} (codex-repatch local-patches/codex_mxc.py; edits here are replaced)',
+        f'[permissions.{PROFILE}]',
+        'description = "Workspace write on MXC, denying the legacy backend\'s profile credential folders"',
+        'extends = ":workspace"',
+        '',
+        f'[permissions.{PROFILE}.filesystem]',
+    ]
+    lines += [f'{toml_literal(str(root / name))} = "deny"' for name in EXCLUSIONS]
+    lines += ['', f'[permissions.{PROFILE}.network]', f'enabled = {"true" if network else "false"}', END]
+    return lines
+
+
+def split_block(lines):
+    """Return lines with the managed block removed, and where it started."""
+    starts = [i for i, line in enumerate(lines) if line.startswith(START)]
+    ends = [i for i, line in enumerate(lines) if line.strip() == END]
+    if not starts and not ends:
+        return lines, None
+    if len(starts) != 1 or len(ends) != 1 or ends[0] < starts[0]:
+        raise StageError('codex-mxc markers are unbalanced')
+    return lines[:starts[0]] + lines[ends[0] + 1:], starts[0]
+
+
+def set_top_level(lines, key, value):
+    first_header = next((i for i, line in enumerate(lines) if HEADER.match(line)), len(lines))
+    pattern = re.compile(rf'^\s*{re.escape(key)}\s*=')
+    entry = f'{key} = "{value}"'
+    for i in range(first_header):
+        if pattern.match(lines[i]):
+            lines[i] = entry
+            return lines
+    return lines[:first_header] + [entry] + lines[first_header:]
+
+
+def set_windows_sandbox(lines, value):
+    """Set [windows] sandbox; return (lines, found) where found is False without [windows]."""
+    entry = f'sandbox = "{value}"'
+    for i, line in enumerate(lines):
+        match = HEADER.match(line)
+        if not match or match.group('key') != 'windows' or line.lstrip().startswith('[['):
+            continue
+        end = next((j for j in range(i + 1, len(lines)) if HEADER.match(lines[j])), len(lines))
+        for j in range(i + 1, end):
+            if re.match(r'^\s*sandbox\s*=', lines[j]):
+                lines[j] = entry
+                return lines, True
+        return lines[:i + 1] + [entry] + lines[i + 1:], True
+    return lines, False
+
+
+def settings(parsed):
+    return {
+        'default_permissions': parsed.get('default_permissions'),
+        'sandbox': (parsed.get('windows') or {}).get('sandbox'),
+    }
+
+
+def expected_after(old, target, with_profile):
+    """The parsed config `old` should become: only the managed settings change."""
+    new = {k: v for k, v in old.items()}
+    new['default_permissions'] = target['default_permissions']
+    windows = dict(new.get('windows') or {})
+    windows['sandbox'] = target['sandbox']
+    new['windows'] = windows
+    permissions = dict(new.get('permissions') or {})
+    permissions.pop(PROFILE, None)
+    if with_profile is not None:
+        permissions[PROFILE] = with_profile
+    if permissions:
+        new['permissions'] = permissions
+    else:
+        new.pop('permissions', None)
+    return new
+
+
+def render(text, mode, profile_root):
+    try:
+        old = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise StageError(f'config.toml does not parse ({error})') from None
+    newline = '\r\n' if '\r\n' in text else '\n'
+    trailing = text.endswith(('\n', '\r\n'))
+    lines, _ = split_block(text.splitlines())
+    target = STAGED if mode == 'stage' else LEGACY
+    lines = set_top_level(lines, 'default_permissions', target['default_permissions'])
+    lines, has_windows = set_windows_sandbox(lines, target['sandbox'])
+    block = []
+    if mode == 'stage':
+        network = bool((old.get('sandbox_workspace_write') or {}).get('network_access', False))
+        block = profile_block(profile_root, network)
+        if not has_windows:
+            block = block[:-1] + ['', '[windows]', f'sandbox = "{target["sandbox"]}"', END]
+    elif not has_windows:
+        block = []
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if block:
+        lines += [''] + block
+    result = newline.join(lines) + (newline if trailing or block else '')
+    parsed = tomllib.loads(result)
+    profile = parsed.get('permissions', {}).get(PROFILE) if mode == 'stage' else None
+    expected = expected_after(old, target, profile)
+    if mode == 'rollback' and not has_windows:
+        expected['windows'].pop('sandbox')
+        if not expected['windows']:
+            expected.pop('windows')
+    if parsed != expected:
+        raise StageError('rewrite changed settings outside the managed ones; left unchanged')
+    return result
+
+
+def codex_homes(home):
+    homes = []
+    for path in sorted(Path(home).glob('.codex*')):
+        config = path / 'config.toml'
+        if path.is_dir() and (path.name == '.codex' or path.name.startswith('.codex-')) and config.is_file():
+            homes.append(path)
+    return homes
+
+
+def write_atomic(config, text, before):
+    if config.is_symlink():
+        raise StageError('config.toml is a link; left unchanged')
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', newline='', dir=config.parent,
+                                     prefix='.config.toml.', delete=False) as handle:
+        handle.write(text)
+        temp = Path(handle.name)
+    if config.stat().st_mtime_ns != before:
+        temp.unlink()
+        raise StageError('config.toml changed while planning; run again')
+    os.replace(temp, config)
+
+
+def run(mode, home):
+    homes = codex_homes(home)
+    if not homes:
+        print(f'no Codex homes under {home}')
+        return 1
+    failed = 0
+    for path in homes:
+        config = path / 'config.toml'
+        label = path.name
+        before = config.stat().st_mtime_ns
+        text = config.read_text(encoding='utf-8')
+        try:
+            current = settings(tomllib.loads(text))
+            if mode == 'check':
+                staged = render(text, 'stage', home) == text
+                print(f'{label}: {"on MXC" if staged else "not staged"} '
+                      f'(default_permissions={current["default_permissions"]}, sandbox={current["sandbox"]})')
+                failed += not staged
+                continue
+            new = render(text, mode, home)
+            if new == text:
+                print(f'{label}: already {mode}d')
+                continue
+            backup = config.with_name('config.toml.pre-mxc')
+            if mode == 'stage' and not backup.exists():
+                backup.write_text(text, encoding='utf-8', newline='')
+            write_atomic(config, new, before)
+            print(f'{label}: {mode}d')
+        except StageError as error:
+            print(f'{label}: {error}')
+            failed += 1
+    return 1 if failed else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    parser.add_argument('mode', choices=('stage', 'check', 'rollback'))
+    parser.add_argument('--home', default=str(Path.home()))
+    args = parser.parse_args(argv)
+    return run(args.mode, args.home)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
