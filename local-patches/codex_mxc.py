@@ -14,6 +14,12 @@ parity with a named permission profile, `workspace-mxc`, that extends the
 built-in `:workspace` profile and denies the legacy backend's exclusion list
 (USERPROFILE_ROOT_EXCLUSIONS in codex-rs/windows-sandbox-rs/src/setup.rs).
 
+The profile also grants read on each junction under the profile that mounts a
+whole volume (a Dev Drive with no drive letter, such as ~/git): MXC reads only
+enumerated volumes implicitly, so without it a T3 worktree cannot read its main
+checkout's .git on another such volume. Run `stage` again after adding one;
+`check` reports the home as not staged until then.
+
 For each Codex home (~/.codex and every ~/.codex-* holding a config.toml),
 `stage` sets:
   default_permissions = "workspace-mxc"
@@ -56,7 +62,45 @@ def toml_literal(value):
     return f"'{value}'"
 
 
-def profile_block(profile_root, network):
+def mounted_read_roots(home, depth=2):
+    """Junctions under the profile that mount a whole volume (`Volume{...}`).
+
+    MXC grants implicit reads only on enumerated volume roots, so a Dev Drive
+    mounted by junction alone is unreadable outside the command's own writable
+    roots: a T3 worktree on one such volume cannot read its main checkout's .git
+    on another. Each junction found gets an explicit read grant.
+    """
+    found = []
+    skip = {name.lower() for name in EXCLUSIONS} | {'appdata'}
+
+    def walk(path, level):
+        try:
+            entries = list(os.scandir(path))
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name.lower() in skip:
+                continue
+            try:
+                is_junction = entry.is_junction()
+            except (AttributeError, OSError):
+                is_junction = False
+            if is_junction:
+                try:
+                    target = os.readlink(entry.path)
+                except OSError:
+                    continue
+                if re.search(r'Volume\{[0-9A-Fa-f-]+\}\\?$', target):
+                    found.append(entry.path)
+                continue
+            if level < depth and entry.is_dir(follow_symlinks=False):
+                walk(entry.path, level + 1)
+
+    walk(home, 1)
+    return sorted(found)
+
+
+def profile_block(profile_root, network, read_roots=()):
     root = PureWindowsPath(profile_root)
     lines = [
         f'{START} (codex-repatch local-patches/codex_mxc.py; edits here are replaced)',
@@ -67,6 +111,7 @@ def profile_block(profile_root, network):
         f'[permissions.{PROFILE}.filesystem]',
     ]
     lines += [f'{toml_literal(str(root / name))} = "deny"' for name in EXCLUSIONS]
+    lines += [f'{toml_literal(str(PureWindowsPath(path)))} = "read"' for path in read_roots]
     lines += ['', f'[permissions.{PROFILE}.network]', f'enabled = {"true" if network else "false"}', END]
     return lines
 
@@ -134,7 +179,7 @@ def expected_after(old, target, with_profile):
     return new
 
 
-def render(text, mode, profile_root):
+def render(text, mode, profile_root, read_roots=()):
     try:
         old = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
@@ -148,7 +193,7 @@ def render(text, mode, profile_root):
     block = []
     if mode == 'stage':
         network = bool((old.get('sandbox_workspace_write') or {}).get('network_access', False))
-        block = profile_block(profile_root, network)
+        block = profile_block(profile_root, network, read_roots)
         if not has_windows:
             block = block[:-1] + ['', '[windows]', f'sandbox = "{target["sandbox"]}"', END]
     elif not has_windows:
@@ -197,6 +242,7 @@ def run(mode, home):
     if not homes:
         print(f'no Codex homes under {home}')
         return 1
+    read_roots = mounted_read_roots(home) if os.name == 'nt' else []
     failed = 0
     for path in homes:
         config = path / 'config.toml'
@@ -206,12 +252,12 @@ def run(mode, home):
         try:
             current = settings(tomllib.loads(text))
             if mode == 'check':
-                staged = render(text, 'stage', home) == text
+                staged = render(text, 'stage', home, read_roots) == text
                 print(f'{label}: {"on MXC" if staged else "not staged"} '
                       f'(default_permissions={current["default_permissions"]}, sandbox={current["sandbox"]})')
                 failed += not staged
                 continue
-            new = render(text, mode, home)
+            new = render(text, mode, home, read_roots)
             if new == text:
                 print(f'{label}: already {mode}d')
                 continue

@@ -64,6 +64,16 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(tomllib.loads(back), tomllib.loads(LEGACY_CONFIG))
         self.assertNotIn('codex-mxc', back)
 
+    def test_volume_junctions_get_read_grants(self):
+        roots = [r'C:\Users\someone\git', r'C:\Users\someone\.t3\worktrees']
+        new = codex_mxc.render(LEGACY_CONFIG, 'stage', HOME, roots)
+        fs = tomllib.loads(new)['permissions']['workspace-mxc']['filesystem']
+        self.assertEqual(fs[r'C:\Users\someone\git'], 'read')
+        self.assertEqual(fs[r'C:\Users\someone\.t3\worktrees'], 'read')
+        self.assertEqual(codex_mxc.render(new, 'stage', HOME, roots), new)
+        # A junction that appears later makes check report the home as stale.
+        self.assertNotEqual(codex_mxc.render(new, 'stage', HOME, roots + [r'C:\Users\someone\src']), new)
+
     def test_network_follows_workspace_write_setting(self):
         config = LEGACY_CONFIG.replace('network_access = true', 'network_access = false')
         parsed = tomllib.loads(codex_mxc.render(config, 'stage', HOME))
