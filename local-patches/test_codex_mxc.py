@@ -335,19 +335,29 @@ class RunTests(unittest.TestCase):
 
 
 class FakeAliases:
-    """GetLogicalDrives and one logon session's DOS devices, over a shared HKCU Run key."""
+    """GetLogicalDrives and one logon session's DOS devices (stacked, as DefineDosDevice keeps
+    them), over a shared HKCU Run key."""
 
     def __init__(self, letters='C', devices=None, run=None, interactive=True):
-        self.devices = {letter: f'\\Device\\HarddiskVolume{i}' for i, letter in enumerate(letters)}
-        self.devices.update(devices or {})
+        self.stacks = {letter: [f'\\Device\\HarddiskVolume{i}'] for i, letter in enumerate(letters)}
+        for letter, target in (devices or {}).items():
+            self.stacks[letter] = [target]
         self.run = run if run is not None else {}
         self.is_interactive = interactive
         self.fail = set()  # 'define', 'remove' or 'set_run': raise OSError once
 
+    @property
+    def devices(self):
+        """The active mapping of each defined letter."""
+        return {letter: stack[0] for letter, stack in self.stacks.items() if stack}
+
+    def push(self, letter, target):
+        """Another program defines `letter:` over whatever it mapped (DefineDosDevice stacks)."""
+        self.stacks.setdefault(letter, []).insert(0, target)
+
     def session(self, interactive):
         """Another logon session of the same user: its own devices, the same Run key."""
-        other = FakeAliases(letters='C', run=self.run, interactive=interactive)
-        return other
+        return FakeAliases(letters='C', run=self.run, interactive=interactive)
 
     def maybe_fail(self, what):
         if what in self.fail:
@@ -360,18 +370,19 @@ class FakeAliases:
     def drive_mask(self):
         return sum(1 << (ord(letter) - ord('A')) for letter in self.devices)
 
-    def target(self, letter):
-        return self.devices.get(letter)
+    def targets(self, letter):
+        return list(self.stacks.get(letter, []))
 
     def define(self, letter, folder):
         self.maybe_fail('define')
-        assert letter not in self.devices
-        self.devices[letter] = '\\??\\' + folder
+        self.push(letter, '\\??\\' + folder)
 
     def remove(self, letter, folder):
         self.maybe_fail('remove')
-        assert self.devices.get(letter) == '\\??\\' + folder
-        del self.devices[letter]
+        stack = self.stacks[letter]
+        stack.remove('\\??\\' + folder)  # DDD_EXACT_MATCH_ON_REMOVE: that mapping, wherever it is
+        if not stack:
+            del self.stacks[letter]
 
     def run_values(self):
         return dict(self.run)
@@ -437,7 +448,7 @@ class AliasTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.run_quiet('stage', tmp, api, read_roots=[GIT])
             fresh = api.session(interactive=True)
-            fresh.devices['Z'] = '\\Device\\HarddiskVolume7'  # a USB drive took Z at logon
+            fresh.push('Z', '\\Device\\HarddiskVolume7')  # a USB drive took Z at logon
             code, out = self.run_quiet('check', tmp, fresh, read_roots=[GIT])
             self.assertEqual(code, 1)
             self.assertIn('collides with', out)
@@ -474,8 +485,11 @@ class AliasTests(unittest.TestCase):
             self.assertIn('interactive session', out)
             self.assertEqual((api.run, set(ssh.devices)), ({}, {'C'}))
             self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            staged = (Path(tmp) / '.codex' / 'config.toml').read_text()
             code, out = self.run_quiet('rollback', tmp, ssh, read_roots=[GIT])
+            self.assertEqual((Path(tmp) / '.codex' / 'config.toml').read_text(), staged)  # homes untouched
         self.assertEqual(code, 1)
+        self.assertIn('nothing rolled back', out)
         self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', GIT)})
         self.assertEqual(api.devices['Z'], '\\??\\' + GIT)
 
@@ -484,11 +498,11 @@ class AliasTests(unittest.TestCase):
                           run={'OneDrive': 'onedrive.exe', 'codex-mxc-alias-Q': alias('Q', GIT) + ' /x'})
         with tempfile.TemporaryDirectory() as tmp:
             self.run_quiet('stage', tmp, api)
-            api.devices['Z'] = '\\??\\C:\\someone-elses'  # Z now points elsewhere: leave it
+            api.push('Z', '\\??\\C:\\someone-elses')  # defined over ours: remove ours only
             self.run_quiet('rollback', tmp, api)
         self.assertEqual(api.run, {'OneDrive': 'onedrive.exe', 'codex-mxc-alias-Q': alias('Q', GIT) + ' /x'})
         self.assertEqual(api.devices['S'], '\\??\\' + GIT)
-        self.assertEqual(api.devices['Z'], '\\??\\C:\\someone-elses')
+        self.assertEqual(api.stacks['Z'], ['\\??\\C:\\someone-elses'])
         self.assertNotIn('Y', api.devices)
 
     def test_rollback_needs_no_codex_home(self):
@@ -499,14 +513,55 @@ class AliasTests(unittest.TestCase):
             self.run_quiet('rollback', tmp, api, read_roots=[GIT])
         self.assertEqual((api.run, set(api.devices)), ({}, {'C'}))
 
-    def test_a_failed_define_keeps_the_entry_rollback_needs(self):
+    def test_a_failed_define_takes_back_the_new_entry(self):
         api = FakeAliases()
         api.fail.add('define')
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 1)
-            self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', GIT)})
+            self.assertEqual((api.run, set(api.devices)), ({}, {'C'}))  # nothing defines it at logon
             self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 0)
         self.assertEqual(api.devices['Z'], '\\??\\' + GIT)
+
+    def test_a_failed_define_after_logoff_keeps_the_existing_entry(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            fresh = api.session(interactive=True)
+            fresh.fail.add('define')
+            self.assertEqual(self.run_quiet('stage', tmp, fresh, read_roots=[GIT])[0], 1)
+        self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', GIT)})
+
+    def test_a_failed_move_keeps_the_old_entry(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            api.push('Z', '\\Device\\HarddiskVolume7')  # ours is stacked under it
+            api.fail.add('set_run')
+            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 1)
+            self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', GIT)})
+            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 0)
+        self.assertEqual(api.run, {'codex-mxc-alias-Y': alias('Y', GIT)})
+        self.assertEqual(api.stacks['Z'], ['\\Device\\HarddiskVolume7'])  # ours removed from under it
+        self.assertEqual(api.devices['Y'], '\\??\\' + GIT)
+
+    def test_a_move_whose_define_fails_keeps_the_old_entry(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            api.push('Z', '\\Device\\HarddiskVolume7')
+            api.fail.add('define')
+            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 1)
+        self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', GIT)})
+        self.assertEqual(api.stacks['Z'], ['\\Device\\HarddiskVolume7', '\\??\\' + GIT])
+
+    def test_rollback_from_another_logon_says_where_the_alias_still_lives(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            code, out = self.run_quiet('rollback', tmp, api.session(interactive=True), read_roots=[GIT])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(api.run, {})
+        self.assertIn('not live in this session', out)
 
     def test_a_failed_removal_keeps_the_entry_for_a_retry(self):
         api = FakeAliases()
@@ -552,13 +607,22 @@ class AliasTests(unittest.TestCase):
         self.assertEqual(codex_mxc.alias_command('Z', spaced), SUBST + 'Z: "' + spaced + '"')
         self.assertEqual(codex_mxc.owned_folder('codex-mxc-alias-Z', SUBST + 'Z: "' + spaced + '"'), spaced)
         self.assertIsNone(codex_mxc.owned_folder('codex-mxc-alias-Y', SUBST + 'Z: ' + GIT))
+        for switch in ('/d', '"/d"', 'git', r'\\server\share', 'C:\\a" /d'):
+            self.assertIsNone(codex_mxc.owned_folder('codex-mxc-alias-Z', SUBST + 'Z: ' + switch), switch)
+        # The Run limit is 260 UTF-16 units, inclusive; a supplementary character takes two.
+        room = 260 - len(codex_mxc.alias_command('Z', HOME + '\\'))
+        exact, over = HOME + '\\' + 'x' * room, HOME + '\\' + 'x' * (room - 1) + '\U0001F600'
+        self.assertEqual(codex_mxc.command_units(codex_mxc.alias_command('Z', exact)), 260)
+        self.assertEqual(len(codex_mxc.alias_command('Z', over)), 260)  # code points fit, units do not
         api = FakeAliases()
-        long_folder = HOME + '\\' + 'x' * 200
         with tempfile.TemporaryDirectory() as tmp:
-            code, out = self.run_quiet('stage', tmp, api, read_roots=[long_folder])
-        self.assertEqual(code, 1)
-        self.assertIn('260 characters', out)
-        self.assertEqual(api.run, {})
+            code, out = self.run_quiet('stage', tmp, api, read_roots=[over])
+            self.assertEqual(code, 1)
+            self.assertIn('260 characters', out)
+            self.assertEqual(api.run, {})
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[exact])[0], 0)
+        self.assertEqual(api.run, {'codex-mxc-alias-Z': codex_mxc.alias_command('Z', exact)})
 
     def test_an_unstaged_home_makes_no_alias(self):
         api = FakeAliases()

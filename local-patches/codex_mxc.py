@@ -40,7 +40,11 @@ folders the profile already grants read; the denies are on the profile's own
 volume and stay as they are. `check` fails when an alias's entry is missing, not
 live, taken by another device, or no longer granted; `rollback` removes only the
 entries (exact name and command) and live aliases it made, keeping an entry
-whose alias it could not remove.
+whose alias it could not remove. From session 0 it rolls nothing back. A copy
+live in another interactive logon ends when that logon does, since its entry
+is gone. The aliases are reachable only by policies with a `:root` read entry
+(mxc-sandbox policy.rs materialize_volume_roots), which already mean
+whole-disk read; restricted read policies never see them.
 
 Network and filesystem stay as they were: the profile is offered only for a home
 whose effective selection it reproduces, the built-in workspace profile, either
@@ -96,7 +100,7 @@ DEFAULT_SKIP = ()
 ALIAS_PREFIX = 'codex-mxc-alias-'
 ALIAS_LETTERS = 'ZYXWVUTSRQPONMLKJIH'  # chosen from the top, away from removable drives
 ALIAS_COMMAND = r'C:\Windows\System32\conhost.exe --headless C:\Windows\System32\subst.exe {letter}: {folder}'
-RUN_COMMAND_LIMIT = 260  # Run and RunOnce entries are limited to 260 characters
+RUN_COMMAND_LIMIT = 260  # Run and RunOnce command lines: at most 260 characters (UTF-16 units)
 DONE = {'stage': 'staged', 'rollback': 'rolled back'}
 HEADER = re.compile(r'^\s*\[\[?\s*(?P<key>[^\]]+?)\s*\]\]?\s*(#.*)?$')
 
@@ -535,16 +539,18 @@ class WindowsAliases:
             raise OSError(self.ctypes.get_last_error(), 'GetLogicalDrives failed')
         return mask
 
-    def target(self, letter):
-        """The current target of `letter:` in this logon session, or None when it is not defined."""
+    def targets(self, letter):
+        """Every mapping of `letter:` in this logon session, the active one first; [] when undefined."""
         size = 1024
         while size <= 1 << 20:
             buffer = self.ctypes.create_unicode_buffer(size)
-            if self.kernel.QueryDosDeviceW(f'{letter}:', buffer, size):
-                return buffer.value
+            length = self.kernel.QueryDosDeviceW(f'{letter}:', buffer, size)
+            if length:
+                text = self.ctypes.wstring_at(self.ctypes.addressof(buffer), length)
+                return [target for target in text.split('\0') if target]
             error = self.ctypes.get_last_error()
             if error == self.ERROR_FILE_NOT_FOUND:
-                return None
+                return []
             if error != self.ERROR_INSUFFICIENT_BUFFER:
                 raise OSError(error, f'QueryDosDevice {letter}: failed')
             size *= 4
@@ -602,9 +608,13 @@ def owned_folder(name, data):
     if not data.startswith(head):
         return None
     folder = data[len(head):]
-    if folder.startswith('"') and folder.endswith('"'):
+    if folder.startswith('"') and folder.endswith('"') and len(folder) > 1:
         folder = folder[1:-1]
-    return folder if folder and alias_command(name[-1], folder) == data else None
+    # Only one absolute folder path: never a switch such as /d, never a quote inside.
+    if not folder or '"' in folder or not PureWindowsPath(folder).is_absolute() \
+            or PureWindowsPath(folder).drive.startswith('\\\\'):
+        return None
+    return folder if alias_command(name[-1], folder) == data else None
 
 
 def scan_aliases(api):
@@ -621,16 +631,74 @@ def scan_aliases(api):
     return ours, reserved
 
 
-def live(api, letter, folder):
-    target = api.target(letter)
-    return target is not None and target.lower() == ('\\??\\' + folder).lower()
+def nt_target(folder):
+    return ('\\??\\' + folder).lower()
+
+
+def mapped(api, letter, folder):
+    """Whether `folder` is among the mappings of `letter:` (active or stacked under another)."""
+    return nt_target(folder) in (target.lower() for target in api.targets(letter))
+
+
+def active(api, letter, folder):
+    """Whether `letter:` currently resolves to `folder`."""
+    targets = api.targets(letter)
+    return bool(targets) and targets[0].lower() == nt_target(folder)
+
+
+def command_units(data):
+    """Length in UTF-16 code units, as the Run key limit counts it."""
+    return len(data.encode('utf-16-le')) // 2
 
 
 def drop_alias(api, letter, folder):
-    """Remove a live alias this script owns, then its Run entry; the entry stays if removal fails."""
-    if live(api, letter, folder):
+    """Remove this script's mapping (exactly, wherever it is stacked), then its Run entry.
+
+    Returns whether a mapping was removed here. The entry stays when the removal fails.
+    """
+    removed = False
+    for _ in range(8):  # DefineDosDevice stacks mappings, so one folder can sit there more than once
+        if not mapped(api, letter, folder):
+            break
         api.remove(letter, folder)
+        removed = True
+    else:
+        raise OSError(0, f'{letter}: still maps {folder} after removing it')
     api.delete_run(ALIAS_PREFIX + letter)
+    return removed
+
+
+def dropped_line(letter, folder, removed, why=''):
+    if removed:
+        return f'alias {letter}: -> {folder} removed{why}'
+    return (f'alias {letter}: -> {folder} logon entry removed{why}; it was not live in this session '
+            '(a copy live in another logon ends when that logon ends)')
+
+
+def free_letter(api, used, mask):
+    return next((c for c in ALIAS_LETTERS if c not in used
+                 and not mask & (1 << (ord(c) - ord('A'))) and not api.targets(c)), None)
+
+
+def place_alias(api, folder, letter):
+    """Publish `letter:` for `folder`: the Run entry, then the mapping; undo the entry if the define fails.
+
+    Returns an error line, or None when the alias is in place.
+    """
+    name, data = ALIAS_PREFIX + letter, alias_command(letter, folder)
+    if command_units(data) > RUN_COMMAND_LIMIT:
+        return f'alias missing for {folder}: its logon command passes {RUN_COMMAND_LIMIT} characters'
+    existed = api.run_values().get(name) == data
+    if not existed:
+        api.set_run(name, data)  # the record first, so a crash after the define leaves a cleanup record
+    if not active(api, letter, folder):
+        try:
+            api.define(letter, folder)
+        except OSError as error:
+            if not existed and not mapped(api, letter, folder):
+                api.delete_run(name)  # nothing of ours is live: take back the entry this run wrote
+            return f'alias for {folder}: {error}'
+    return None
 
 
 def sync_aliases(mode, folders, api):
@@ -644,8 +712,7 @@ def sync_aliases(mode, folders, api):
                      'interactive session (this is session 0, which cannot see its aliases)'], False)
         for letter, folder in sorted(ours.items()):
             try:
-                drop_alias(api, letter, folder)
-                lines.append(f'alias {letter}: -> {folder} removed')
+                lines.append(dropped_line(letter, folder, drop_alias(api, letter, folder)))
             except OSError as error:
                 lines.append(f'alias {letter}: -> {folder} not removed ({error}); its logon entry is kept')
                 ok = False
@@ -661,12 +728,12 @@ def sync_aliases(mode, folders, api):
                 ok = False
             elif not interactive:
                 lines.append(f'alias {letter}: -> {folder} (logon entry; live state not visible from session 0)')
-            elif live(api, letter, folder):
+            elif active(api, letter, folder):
                 lines.append(f'alias {letter}: -> {folder} (logon entry, live)')
             else:
-                target = api.target(letter)
+                targets = api.targets(letter)
                 lines.append(f'alias {letter}: -> {folder} ' + (
-                    f'collides with {target}' if target else 'is not live') + '; run codex_mxc.py stage')
+                    f'collides with {targets[0]}' if targets else 'is not live') + '; run codex_mxc.py stage')
                 ok = False
         for letter, folder in sorted(ours.items()):
             if folder.lower() not in wanted:
@@ -681,38 +748,36 @@ def sync_aliases(mode, folders, api):
         if folder.lower() in wanted:
             continue
         try:
-            drop_alias(api, letter, folder)
-            lines.append(f'alias {letter}: -> {folder} removed (no longer granted)')
+            lines.append(dropped_line(letter, folder, drop_alias(api, letter, folder), ' (no longer granted)'))
         except OSError as error:
             lines.append(f'alias {letter}: -> {folder} not removed ({error}); its logon entry is kept')
             ok = False
     used = set(reserved) | {letter for letter, folder in ours.items() if folder.lower() in wanted}
     for key, folder in sorted(wanted.items()):
         try:
-            letter = by_folder.get(key)
-            if letter is not None and api.target(letter) is not None and not live(api, letter, folder):
-                lines.append(f'alias {letter}: for {folder} is taken by {api.target(letter)}; moving it')
-                api.delete_run(ALIAS_PREFIX + letter)  # ours, and nothing of ours is live there
-                letter = None
-            if letter is None:
-                letter = next((c for c in ALIAS_LETTERS if c not in used
-                               and not mask & (1 << (ord(c) - ord('A'))) and api.target(c) is None), None)
-            if letter is None:
-                lines.append(f'alias missing for {folder}: no free drive letter')
+            old = by_folder.get(key)
+            if old is not None and (not api.targets(old) or active(api, old, folder)):
+                error = place_alias(api, folder, old)
+            else:
+                letter = free_letter(api, used, mask)
+                if letter is None:
+                    error = f'alias missing for {folder}: no free drive letter'
+                else:
+                    used.add(letter)
+                    if old is not None:
+                        lines.append(f'alias {old}: for {folder} is taken by {api.targets(old)[0]}; '
+                                     f'moving it to {letter}:')
+                    error = place_alias(api, folder, letter)
+                    if error is None and old is not None:
+                        drop_alias(api, old, folder)  # only once the new alias works
+                        old = letter
+                    elif error is None:
+                        old = letter
+            if error is None:
+                lines.append(f'alias {old}: -> {folder} (logon entry, live)')
+            else:
+                lines.append(error)
                 ok = False
-                continue
-            used.add(letter)
-            data = alias_command(letter, folder)
-            if len(data) >= RUN_COMMAND_LIMIT:
-                lines.append(f'alias missing for {folder}: its logon command passes '
-                             f'{RUN_COMMAND_LIMIT} characters')
-                ok = False
-                continue
-            if api.run_values().get(ALIAS_PREFIX + letter) != data:
-                api.set_run(ALIAS_PREFIX + letter, data)  # the record first, so rollback finds a partial define
-            if not live(api, letter, folder):
-                api.define(letter, folder)
-            lines.append(f'alias {letter}: -> {folder} (logon entry, live)')
         except OSError as error:
             lines.append(f'alias for {folder}: {error}')
             ok = False
@@ -759,6 +824,17 @@ def run(mode, home, skip=DEFAULT_SKIP, denies=(), profile_root=None, read_roots=
     """`aliases` is the drive-letter seam: WindowsAliases on Windows, a fake in tests, else skipped."""
     if aliases is None and os.name == 'nt':
         aliases = WindowsAliases()
+    if mode == 'rollback' and aliases is not None:
+        try:
+            stranded = not aliases.interactive() and scan_aliases(aliases)[0]
+        except Exception as error:  # noqa: BLE001 - cannot tell: do not half-roll back
+            print(f'drive-letter aliases: {error}; nothing rolled back')
+            return 1
+        if stranded:
+            # Restoring the homes here would leave aliases only the interactive session can remove.
+            print('nothing rolled back: run rollback from the interactive session T3 runs in '
+                  '(this is session 0, which cannot see the drive-letter aliases)')
+            return 1
     failed, grants = run_homes(mode, home, skip, denies, profile_root, read_roots)
     if aliases is None or (failed is None and mode != 'rollback'):
         return 1 if failed is None else failed
