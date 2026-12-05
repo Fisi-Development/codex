@@ -25,6 +25,27 @@ read on the folder mount points the volume API reports inside the user profile,
 leaving out AppData and anything denied. Run `stage` again
 after mounting one; `check` reports the home as not staged until then.
 
+That grant does not survive a client that sends each turn a legacy sandbox mode,
+as T3 Code does for every sandboxed Codex turn (pingdotgg/t3code#20266): Codex
+then rebuilds the allow rules and keeps only the denies. So `stage` also gives
+each read-granted mount folder a drive-letter alias (what `subst` makes), which
+puts it in GetLogicalDrives and so in MXC's implicit volume read whatever the
+turn's allow rules. It defines the alias in the current logon session and adds a
+per-user Run entry (`codex-mxc-alias-<letter>`, a headless `subst`) that defines
+it again at each logon. Aliases belong to one logon session, so run `stage` and
+`rollback` from the interactive session T3 runs in: from session 0 (SSH) they
+leave aliases and their entries alone and exit 1, and `check` there checks only
+the entries. The aliases come only from homes `check` passes and reach only
+folders the profile already grants read; the denies are on the profile's own
+volume and stay as they are. `check` fails when an alias's entry is missing, not
+live, taken by another device, or no longer granted; `rollback` removes only the
+entries (exact name and command) and live aliases it made, keeping an entry
+whose alias it could not remove. From session 0 it rolls nothing back. A copy
+live in another interactive logon ends when that logon does, since its entry
+is gone. The aliases are reachable only by policies with a `:root` read entry
+(mxc-sandbox policy.rs materialize_volume_roots), which already mean
+whole-disk read; restricted read policies never see them.
+
 Network and filesystem stay as they were: the profile is offered only for a home
 whose effective selection it reproduces, the built-in workspace profile, either
 named (`default_permissions = ":workspace"`, network restricted) or implied by
@@ -68,13 +89,18 @@ EXCLUSIONS = ('.ssh', '.tsh', '.brev', '.gnupg', '.aws', '.azure', '.kube',
 SSH_PATH_DIRECTIVES = ('certificatefile', 'controlpath', 'globalknownhostsfile', 'identityagent',
                        'identityfile', 'revokedhostkeys', 'userknownhostsfile')
 GLOB_CHARS = set('*?[]{}')
-# T3 Code sends each sandboxed turn a legacy sandbox mode (pingdotgg/t3code#48999).
-# Codex keeps the session's deny entries through that override
-# (from_legacy_sandbox_policy_preserving_deny_entries), so the credential denies
-# hold in T3 turns, but it rebuilds the allow rules: the mount-point read grants
-# do not reach them, and git in a T3 worktree on a letterless Dev Drive cannot
-# read the main checkout's .git in a sandboxed (non-full-access) T3 turn.
+# T3 Code sends each sandboxed turn a legacy sandbox mode (pingdotgg/t3code#20266;
+# #48999 was closed as its duplicate). Codex keeps the session's deny entries
+# through that override (from_legacy_sandbox_policy_preserving_deny_entries), so
+# the credential denies hold in T3 turns, but it rebuilds the allow rules and the
+# mount-point read grants do not reach them. The drive-letter aliases below make
+# those folders implicit-read volumes, so git in a T3 worktree on one letterless
+# Dev Drive can still read its main checkout's .git on another.
 DEFAULT_SKIP = ()
+ALIAS_PREFIX = 'codex-mxc-alias-'
+ALIAS_LETTERS = 'ZYXWVUTSRQPONMLKJIH'  # chosen from the top, away from removable drives
+ALIAS_COMMAND = r'C:\Windows\System32\conhost.exe --headless C:\Windows\System32\subst.exe {letter}: {folder}'
+RUN_COMMAND_LIMIT = 260  # Run and RunOnce command lines: at most 260 characters (UTF-16 units)
 DONE = {'stage': 'staged', 'rollback': 'rolled back'}
 HEADER = re.compile(r'^\s*\[\[?\s*(?P<key>[^\]]+?)\s*\]\]?\s*(#.*)?$')
 
@@ -251,6 +277,14 @@ def ssh_dependency_children(profile):
     return sorted(children, key=str.lower)
 
 
+def read_grants(profile_root, read_roots, deny_paths):
+    """The mount folders the profile grants read: inside the profile, not it, not AppData, not denied."""
+    root = PureWindowsPath(exact_path(profile_root))
+    return [exact_path(p) for p in read_roots
+            if inside(p, root) and not inside(root, p) and not inside(p, root / 'AppData')
+            and not any(inside(p, d) for d in deny_paths)]
+
+
 def profile_block(original, profile_root, network, denies=(), read_roots=()):
     root = PureWindowsPath(exact_path(profile_root))
     deny_paths, seen = [], set()
@@ -258,9 +292,7 @@ def profile_block(original, profile_root, network, denies=(), read_roots=()):
         if path.lower() not in seen:
             seen.add(path.lower())
             deny_paths.append(path)
-    reads = [exact_path(p) for p in read_roots
-             if inside(p, root) and not inside(root, p) and not inside(p, root / 'AppData')
-             and not any(inside(p, d) for d in deny_paths)]
+    reads = read_grants(profile_root, read_roots, deny_paths)
     lines = [
         f'{START} {json.dumps(original, sort_keys=True)} (codex-repatch local-patches/codex_mxc.py; edits here are replaced)',
         f'[permissions.{PROFILE}]',
@@ -478,6 +510,312 @@ def render(text, mode, profile_root, denies=(), read_roots=(), extra_denies=()):
     return result
 
 
+class WindowsAliases:
+    """Drive-letter aliases (DOS devices, as subst makes) and their per-user Run entries."""
+    RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
+    DDD_RAW_TARGET_PATH, DDD_REMOVE_DEFINITION, DDD_EXACT_MATCH_ON_REMOVE = 1, 2, 4
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER = 2, 122
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self.ctypes = ctypes
+        self.wintypes = wintypes
+        self.kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        self.kernel.QueryDosDeviceW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        self.kernel.DefineDosDeviceW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        self.kernel.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+
+    def interactive(self):
+        """Whether this process runs in a logon session with a desktop (not session 0, where sshd runs)."""
+        session = self.wintypes.DWORD(0)
+        if not self.kernel.ProcessIdToSessionId(self.kernel.GetCurrentProcessId(), self.ctypes.byref(session)):
+            raise OSError(self.ctypes.get_last_error(), 'ProcessIdToSessionId failed')
+        return session.value != 0
+
+    def drive_mask(self):
+        mask = self.kernel.GetLogicalDrives()
+        if not mask:
+            raise OSError(self.ctypes.get_last_error(), 'GetLogicalDrives failed')
+        return mask
+
+    def targets(self, letter):
+        """Every mapping of `letter:` in this logon session, the active one first; [] when undefined."""
+        size = 1024
+        while size <= 1 << 20:
+            buffer = self.ctypes.create_unicode_buffer(size)
+            length = self.kernel.QueryDosDeviceW(f'{letter}:', buffer, size)
+            if length:
+                text = self.ctypes.wstring_at(self.ctypes.addressof(buffer), length)
+                return [target for target in text.split('\0') if target]
+            error = self.ctypes.get_last_error()
+            if error == self.ERROR_FILE_NOT_FOUND:
+                return []
+            if error != self.ERROR_INSUFFICIENT_BUFFER:
+                raise OSError(error, f'QueryDosDevice {letter}: failed')
+            size *= 4
+        raise OSError(self.ERROR_INSUFFICIENT_BUFFER, f'QueryDosDevice {letter}: target too long')
+
+    def define(self, letter, folder):
+        if not self.kernel.DefineDosDeviceW(0, f'{letter}:', folder):
+            raise OSError(self.ctypes.get_last_error(), f'DefineDosDevice {letter}: failed')
+
+    def remove(self, letter, folder):
+        flags = self.DDD_RAW_TARGET_PATH | self.DDD_REMOVE_DEFINITION | self.DDD_EXACT_MATCH_ON_REMOVE
+        if not self.kernel.DefineDosDeviceW(flags, f'{letter}:', '\\??\\' + folder):
+            raise OSError(self.ctypes.get_last_error(), f'removing {letter}: failed')
+
+    def run_values(self):
+        import winreg
+        values = {}
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY) as key:
+                index = 0
+                while True:
+                    try:
+                        name, data, _ = winreg.EnumValue(key, index)
+                    except OSError:
+                        break
+                    values[name] = data
+                    index += 1
+        except FileNotFoundError:
+            pass
+        return values
+
+    def set_run(self, name, data):
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY) as key:
+            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, data)
+
+    def delete_run(self, name):
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, name)
+
+
+def alias_command(letter, folder):
+    """The Run entry data that defines `letter:` for `folder` at logon, with no console window."""
+    target = f'"{folder}"' if ' ' in folder else folder
+    return ALIAS_COMMAND.format(letter=letter, folder=target)
+
+
+def owned_folder(name, data):
+    """The folder a Run value aliases when this script wrote it (exact name and command), else None."""
+    if not (name.startswith(ALIAS_PREFIX) and len(name) == len(ALIAS_PREFIX) + 1
+            and name[-1] in ALIAS_LETTERS and isinstance(data, str)):
+        return None
+    head = alias_command(name[-1], '')
+    if not data.startswith(head):
+        return None
+    folder = data[len(head):]
+    if folder.startswith('"') and folder.endswith('"') and len(folder) > 1:
+        folder = folder[1:-1]
+    # Only one absolute folder path: never a switch such as /d, never a quote inside.
+    if not folder or '"' in folder or not PureWindowsPath(folder).is_absolute() \
+            or PureWindowsPath(folder).drive.startswith('\\\\'):
+        return None
+    return folder if alias_command(name[-1], folder) == data else None
+
+
+def scan_aliases(api):
+    """({letter: folder} this script owns, letters any other codex-mxc-alias-* value names)."""
+    ours, reserved = {}, set()
+    for name, data in api.run_values().items():
+        if not name.lower().startswith(ALIAS_PREFIX):
+            continue
+        folder = owned_folder(name, data)
+        if folder is None:
+            reserved.add(name[len(ALIAS_PREFIX):].upper())
+        else:
+            ours[name[-1]] = folder
+    return ours, reserved
+
+
+def nt_target(folder):
+    return ('\\??\\' + folder).lower()
+
+
+def mapped(api, letter, folder):
+    """Whether `folder` is among the mappings of `letter:` (active or stacked under another)."""
+    return nt_target(folder) in (target.lower() for target in api.targets(letter))
+
+
+def active(api, letter, folder):
+    """Whether `letter:` currently resolves to `folder`."""
+    targets = api.targets(letter)
+    return bool(targets) and targets[0].lower() == nt_target(folder)
+
+
+def command_units(data):
+    """Length in UTF-16 code units, as the Run key limit counts it."""
+    return len(data.encode('utf-16-le')) // 2
+
+
+def drop_alias(api, letter, folder):
+    """Remove this script's mapping (exactly, wherever it is stacked), then its Run entry.
+
+    Returns whether a mapping was removed here. The entry stays when the removal fails.
+    """
+    removed = False
+    for _ in range(8):  # DefineDosDevice stacks mappings, so one folder can sit there more than once
+        if not mapped(api, letter, folder):
+            break
+        api.remove(letter, folder)
+        removed = True
+    else:
+        raise OSError(0, f'{letter}: still maps {folder} after removing it')
+    api.delete_run(ALIAS_PREFIX + letter)
+    return removed
+
+
+def dropped_line(letter, folder, removed, why=''):
+    if removed:
+        return f'alias {letter}: -> {folder} removed{why}'
+    return (f'alias {letter}: -> {folder} logon entry removed{why}; it was not live in this session '
+            '(a copy live in another logon ends when that logon ends)')
+
+
+def free_letter(api, used, mask):
+    return next((c for c in ALIAS_LETTERS if c not in used
+                 and not mask & (1 << (ord(c) - ord('A'))) and not api.targets(c)), None)
+
+
+def place_alias(api, folder, letter):
+    """Publish `letter:` for `folder`: the Run entry, then the mapping; undo the entry if the define fails.
+
+    Returns an error line, or None when the alias is in place.
+    """
+    name, data = ALIAS_PREFIX + letter, alias_command(letter, folder)
+    if command_units(data) > RUN_COMMAND_LIMIT:
+        return f'alias missing for {folder}: its logon command passes {RUN_COMMAND_LIMIT} characters'
+    existed = api.run_values().get(name) == data
+    if not existed:
+        api.set_run(name, data)  # the record first, so a crash after the define leaves a cleanup record
+    if not active(api, letter, folder):
+        try:
+            api.define(letter, folder)
+        except OSError as error:
+            if not existed and not mapped(api, letter, folder):
+                api.delete_run(name)  # nothing of ours is live: take back the entry this run wrote
+            return f'alias for {folder}: {error}'
+    return None
+
+
+def sync_aliases(mode, folders, api):
+    """Make, check or remove the aliases for `folders`; return (output lines, ok)."""
+    ours, reserved = scan_aliases(api)
+    interactive = api.interactive()
+    lines, ok = [], True
+    if mode == 'rollback':
+        if not interactive and ours:
+            return ([f'aliases: {len(ours)} logon entries left in place; run rollback from the '
+                     'interactive session (this is session 0, which cannot see its aliases)'], False)
+        for letter, folder in sorted(ours.items()):
+            try:
+                lines.append(dropped_line(letter, folder, drop_alias(api, letter, folder)))
+            except OSError as error:
+                lines.append(f'alias {letter}: -> {folder} not removed ({error}); its logon entry is kept')
+                ok = False
+        return lines, ok
+    wanted = {folder.lower(): folder for folder in folders}
+    # One letter serves each folder; a failed move can leave a second owned entry for it.
+    by_folder = {}
+    for letter, folder in sorted(ours.items()):
+        key = folder.lower()
+        if key in wanted and (key not in by_folder or (
+                interactive and active(api, letter, folder) and not active(api, by_folder[key], folder))):
+            by_folder[key] = letter
+    extras = sorted((letter, folder) for letter, folder in ours.items()
+                    if folder.lower() in wanted and by_folder[folder.lower()] != letter)
+    if mode == 'check':
+        for key, folder in sorted(wanted.items()):
+            letter = by_folder.get(key)
+            if letter is None:
+                lines.append(f'alias missing for {folder}: sandboxed T3 turns cannot read it; '
+                             'run codex_mxc.py stage from the interactive session')
+                ok = False
+            elif not interactive:
+                lines.append(f'alias {letter}: -> {folder} (logon entry; live state not visible from session 0)')
+            elif active(api, letter, folder):
+                lines.append(f'alias {letter}: -> {folder} (logon entry, live)')
+            else:
+                targets = api.targets(letter)
+                lines.append(f'alias {letter}: -> {folder} ' + (
+                    f'collides with {targets[0]}' if targets else 'is not live') + '; run codex_mxc.py stage')
+                ok = False
+        for letter, folder in sorted(ours.items()):
+            if folder.lower() not in wanted:
+                lines.append(f'alias {letter}: -> {folder} is no longer granted; run codex_mxc.py stage')
+                ok = False
+        for letter, folder in extras:
+            lines.append(f'alias {letter}: -> {folder} is a leftover second entry; run codex_mxc.py stage')
+            ok = False
+        return lines, ok
+    if not interactive:
+        return (['aliases: not changed; run stage from the interactive session T3 runs in '
+                 '(this is session 0, whose aliases T3 cannot see)'], False)
+    mask = api.drive_mask()
+    for letter, folder in sorted(ours.items()):
+        if folder.lower() in wanted:
+            continue
+        try:
+            lines.append(dropped_line(letter, folder, drop_alias(api, letter, folder), ' (no longer granted)'))
+        except OSError as error:
+            lines.append(f'alias {letter}: -> {folder} not removed ({error}); its logon entry is kept')
+            ok = False
+    used = set(reserved) | {letter for letter, folder in ours.items() if folder.lower() in wanted}
+    placed = set()
+    for key, folder in sorted(wanted.items()):
+        try:
+            old = by_folder.get(key)
+            if old is not None and (not api.targets(old) or active(api, old, folder)):
+                error = place_alias(api, folder, old)
+            else:
+                letter = free_letter(api, used, mask)
+                if letter is None:
+                    error = f'alias missing for {folder}: no free drive letter'
+                else:
+                    used.add(letter)
+                    if old is not None:
+                        lines.append(f'alias {old}: for {folder} is taken by {api.targets(old)[0]}; '
+                                     f'moving it to {letter}:')
+                    error = place_alias(api, folder, letter)
+                    if error is None and old is not None:
+                        try:
+                            drop_alias(api, old, folder)  # only once the new alias works
+                        except OSError as drop_error:
+                            lines.append(f'alias {old}: -> {folder} not removed ({drop_error}); '
+                                         'its logon entry is kept and the next stage retries it')
+                            ok = False
+                        old = letter
+                    elif error is None:
+                        old = letter
+            if error is None:
+                placed.add(key)
+                lines.append(f'alias {old}: -> {folder} (logon entry, live)')
+            else:
+                lines.append(error)
+                ok = False
+        except OSError as error:
+            lines.append(f'alias for {folder}: {error}')
+            ok = False
+    for letter, folder in extras:  # retried on every stage until it succeeds
+        if folder.lower() not in placed:
+            continue
+        try:
+            lines.append(dropped_line(letter, folder, drop_alias(api, letter, folder), ' (leftover entry)'))
+        except OSError as error:
+            lines.append(f'alias {letter}: -> {folder} not removed ({error}); its logon entry is kept')
+            ok = False
+    return lines, ok
+
+
+def profile_reads(text):
+    """The read grants of the workspace-mxc profile in a config's text."""
+    filesystem = tomllib.loads(text).get('permissions', {}).get(PROFILE, {}).get('filesystem', {})
+    return [folder for folder, access in filesystem.items() if access == 'read']
+
+
 def codex_homes(home):
     homes = []
     for path in sorted(Path(home).glob('.codex*')):
@@ -508,12 +846,44 @@ def write_atomic(path, text, before=None):
         temp.unlink(missing_ok=True)
 
 
-def run(mode, home, skip=DEFAULT_SKIP, denies=(), profile_root=None, read_roots=None):
+def run(mode, home, skip=DEFAULT_SKIP, denies=(), profile_root=None, read_roots=None, aliases=None):
+    """`aliases` is the drive-letter seam: WindowsAliases on Windows, a fake in tests, else skipped."""
+    if aliases is None and os.name == 'nt':
+        aliases = WindowsAliases()
+    if mode == 'rollback' and aliases is not None:
+        try:
+            stranded = not aliases.interactive() and scan_aliases(aliases)[0]
+        except Exception as error:  # noqa: BLE001 - cannot tell: do not half-roll back
+            print(f'drive-letter aliases: {error}; nothing rolled back')
+            return 1
+        if stranded:
+            # Restoring the homes here would leave aliases only the interactive session can remove.
+            print('nothing rolled back: run rollback from the interactive session T3 runs in '
+                  '(this is session 0, which cannot see the drive-letter aliases)')
+            return 1
+    failed, grants = run_homes(mode, home, skip, denies, profile_root, read_roots)
+    if aliases is None or (failed is None and mode != 'rollback'):
+        return 1 if failed is None else failed
+    try:
+        lines, ok = sync_aliases(mode, grants, aliases)
+    except Exception as error:  # noqa: BLE001 - report it; the homes are already handled
+        lines, ok = [f'drive-letter aliases: {error}'], False
+    for line in lines:
+        print(line)
+    return 1 if failed is None or failed or not ok else 0
+
+
+def run_homes(mode, home, skip, denies, profile_root, read_roots):
+    """Stage, check or roll back each home.
+
+    Returns (exit code or None when there is nothing to do, read grants). The grants come only
+    from homes that are staged and current after this run, the ones `check` passes.
+    """
     homes = [path for path in codex_homes(home)
              if not any(fnmatch.fnmatch(path.name, pattern) for pattern in skip)]
     if not homes:
         print(f'no Codex homes under {home}')
-        return 1
+        return None, []
     if profile_root is None:
         profile_root = os.environ.get('USERPROFILE') or str(Path.home())
     try:
@@ -523,8 +893,8 @@ def run(mode, home, skip=DEFAULT_SKIP, denies=(), profile_root=None, read_roots=
                    for child in ssh_dependency_children(profile_root)]
     except Exception as error:  # noqa: BLE001 - report and stop rather than stage partial denies
         print(f'cannot list mount points or ssh config dependencies: {error}')
-        return 1
-    failed = 0
+        return None, []
+    failed, grants = 0, {}
     for path in homes:
         config = path / 'config.toml'
         label = path.name
@@ -537,20 +907,24 @@ def run(mode, home, skip=DEFAULT_SKIP, denies=(), profile_root=None, read_roots=
                 print(f'{label}: {"on MXC" if staged else "not staged"} '
                       f'(default_permissions={current["default_permissions"]}, sandbox={current["sandbox"]})')
                 failed += not staged
+                if staged:
+                    grants.update((folder.lower(), folder) for folder in profile_reads(text))
                 continue
             new = render(text, mode, profile_root, denies, read_roots, derived)
             if new == text:
                 print(f'{label}: already {DONE[mode]}')
-                continue
-            backup = config.with_name('config.toml.pre-mxc')
-            if mode == 'stage' and not any(line.startswith(START) for line in text.splitlines()):
-                write_atomic(backup, text)  # refreshed while unstaged, so it is the latest original
-            write_atomic(config, new, before)
-            print(f'{label}: {DONE[mode]}')
+            else:
+                backup = config.with_name('config.toml.pre-mxc')
+                if mode == 'stage' and not any(line.startswith(START) for line in text.splitlines()):
+                    write_atomic(backup, text)  # refreshed while unstaged, so it is the latest original
+                write_atomic(config, new, before)
+                print(f'{label}: {DONE[mode]}')
+            if mode == 'stage':
+                grants.update((folder.lower(), folder) for folder in profile_reads(new))
         except Exception as error:  # noqa: BLE001 - one home's failure must not stop the others
             print(f'{label}: {error}')
             failed += 1
-    return 1 if failed else 0
+    return (1 if failed else 0), list(grants.values())
 
 
 def main(argv=None):
