@@ -335,12 +335,27 @@ class RunTests(unittest.TestCase):
 
 
 class FakeAliases:
-    """GetLogicalDrives, the session's DOS devices and the HKCU Run key, in memory."""
+    """GetLogicalDrives and one logon session's DOS devices, over a shared HKCU Run key."""
 
-    def __init__(self, letters='C', devices=None, run=None):
+    def __init__(self, letters='C', devices=None, run=None, interactive=True):
         self.devices = {letter: f'\\Device\\HarddiskVolume{i}' for i, letter in enumerate(letters)}
         self.devices.update(devices or {})
-        self.run = dict(run or {})
+        self.run = run if run is not None else {}
+        self.is_interactive = interactive
+        self.fail = set()  # 'define', 'remove' or 'set_run': raise OSError once
+
+    def session(self, interactive):
+        """Another logon session of the same user: its own devices, the same Run key."""
+        other = FakeAliases(letters='C', run=self.run, interactive=interactive)
+        return other
+
+    def maybe_fail(self, what):
+        if what in self.fail:
+            self.fail.discard(what)
+            raise OSError(5, f'{what} failed')
+
+    def interactive(self):
+        return self.is_interactive
 
     def drive_mask(self):
         return sum(1 << (ord(letter) - ord('A')) for letter in self.devices)
@@ -349,10 +364,12 @@ class FakeAliases:
         return self.devices.get(letter)
 
     def define(self, letter, folder):
+        self.maybe_fail('define')
         assert letter not in self.devices
         self.devices[letter] = '\\??\\' + folder
 
     def remove(self, letter, folder):
+        self.maybe_fail('remove')
         assert self.devices.get(letter) == '\\??\\' + folder
         del self.devices[letter]
 
@@ -360,6 +377,7 @@ class FakeAliases:
         return dict(self.run)
 
     def set_run(self, name, data):
+        self.maybe_fail('set_run')
         self.run[name] = data
 
     def delete_run(self, name):
@@ -368,11 +386,11 @@ class FakeAliases:
 
 GIT = HOME + r'\git'
 WORKTREES = HOME + r'\.t3\worktrees'
-GIT_ALIAS = r'C:\Windows\System32\conhost.exe --headless C:\Windows\System32\subst.exe Z: ' + GIT
+SUBST = r'C:\Windows\System32\conhost.exe --headless C:\Windows\System32\subst.exe '
 
 
 def alias(letter, folder):
-    return r'C:\Windows\System32\conhost.exe --headless C:\Windows\System32\subst.exe ' + f'{letter}: {folder}'
+    return SUBST + f'{letter}: {folder}'
 
 
 class AliasTests(unittest.TestCase):
@@ -390,29 +408,43 @@ class AliasTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, out = self.run_quiet('stage', tmp, api)
         self.assertEqual(code, 0, out)
-        # Folders take letters from Z down in path order: .t3\\worktrees sorts before git.
+        # Folders take letters from Z down in path order: .t3\worktrees sorts before git.
         self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', WORKTREES),
                                    'codex-mxc-alias-Y': alias('Y', GIT)})
         self.assertEqual(api.devices['Z'], '\\??\\' + WORKTREES)
         self.assertEqual(api.devices['Y'], '\\??\\' + GIT)
         self.assertIn('alias Y: -> ' + GIT + ' (logon entry, live)', out)
 
-    def test_a_letter_in_use_is_skipped(self):
-        api = FakeAliases(letters='CZ')
+    def test_a_letter_in_use_or_named_by_a_foreign_entry_is_skipped(self):
+        api = FakeAliases(letters='CZ', run={'Codex-MXC-Alias-Y': 'something else'})
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 0)
-        self.assertEqual(api.devices['Y'], '\\??\\' + GIT)
+        self.assertEqual(api.devices['X'], '\\??\\' + GIT)
         self.assertEqual(api.devices['Z'], '\\Device\\HarddiskVolume1')
+        self.assertEqual(api.run['Codex-MXC-Alias-Y'], 'something else')
 
     def test_restage_keeps_the_letter_and_redefines_it_after_logoff(self):
         api = FakeAliases()
         with tempfile.TemporaryDirectory() as tmp:
             self.run_quiet('stage', tmp, api, read_roots=[GIT])
-            del api.devices['Z']  # a new logon session before the Run entry ran
-            api.devices['Y'] = '\\Device\\HarddiskVolume9'
-            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 0)
-        self.assertEqual(api.devices['Z'], '\\??\\' + GIT)
-        self.assertEqual(api.run, {'codex-mxc-alias-Z': GIT_ALIAS})
+            fresh = api.session(interactive=True)  # a new logon before the Run entry ran
+            self.assertEqual(self.run_quiet('stage', tmp, fresh, read_roots=[GIT])[0], 0)
+        self.assertEqual(fresh.devices['Z'], '\\??\\' + GIT)
+        self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', GIT)})
+
+    def test_a_saved_letter_taken_by_another_device_moves(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            fresh = api.session(interactive=True)
+            fresh.devices['Z'] = '\\Device\\HarddiskVolume7'  # a USB drive took Z at logon
+            code, out = self.run_quiet('check', tmp, fresh, read_roots=[GIT])
+            self.assertEqual(code, 1)
+            self.assertIn('collides with', out)
+            self.assertEqual(self.run_quiet('stage', tmp, fresh, read_roots=[GIT])[0], 0)
+        self.assertEqual(fresh.devices['Z'], '\\Device\\HarddiskVolume7')
+        self.assertEqual(fresh.devices['Y'], '\\??\\' + GIT)
+        self.assertEqual(api.run, {'codex-mxc-alias-Y': alias('Y', GIT)})
 
     def test_check_fails_and_says_what_to_run_when_an_alias_is_missing(self):
         api = FakeAliases()
@@ -425,50 +457,115 @@ class AliasTests(unittest.TestCase):
         self.assertIn('alias missing for ' + GIT, out)
         self.assertIn('codex_mxc.py stage', out)
 
-    def test_check_reports_an_alias_not_live_in_this_session_without_failing(self):
+    def test_check_from_session_0_checks_only_the_logon_entry(self):
         api = FakeAliases()
         with tempfile.TemporaryDirectory() as tmp:
             self.run_quiet('stage', tmp, api, read_roots=[GIT])
-            del api.devices['Z']  # check run over SSH sees another logon session
-            code, out = self.run_quiet('check', tmp, api, read_roots=[GIT])
+            code, out = self.run_quiet('check', tmp, api.session(interactive=False), read_roots=[GIT])
         self.assertEqual(code, 0, out)
-        self.assertIn('not live in this session', out)
+        self.assertIn('live state not visible from session 0', out)
+
+    def test_stage_and_rollback_from_session_0_change_nothing(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            ssh = api.session(interactive=False)
+            code, out = self.run_quiet('stage', tmp, ssh, read_roots=[GIT])
+            self.assertEqual(code, 1)
+            self.assertIn('interactive session', out)
+            self.assertEqual((api.run, set(ssh.devices)), ({}, {'C'}))
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            code, out = self.run_quiet('rollback', tmp, ssh, read_roots=[GIT])
+        self.assertEqual(code, 1)
+        self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', GIT)})
+        self.assertEqual(api.devices['Z'], '\\??\\' + GIT)
 
     def test_rollback_removes_only_its_own_entries_and_aliases(self):
-        api = FakeAliases(devices={'S': '\\??\\C:\\elsewhere'},
-                          run={'OneDrive': 'onedrive.exe', 'codex-mxc-other': 'x'})
+        api = FakeAliases(devices={'S': '\\??\\' + GIT},  # a manual subst of the same folder
+                          run={'OneDrive': 'onedrive.exe', 'codex-mxc-alias-Q': alias('Q', GIT) + ' /x'})
         with tempfile.TemporaryDirectory() as tmp:
             self.run_quiet('stage', tmp, api)
-            api.devices['Z'] = '\\??\\C:\\someone-elses'  # Z now points somewhere else: leave it
-            self.assertEqual(self.run_quiet('rollback', tmp, api)[0], 0)
-        self.assertEqual(api.run, {'OneDrive': 'onedrive.exe', 'codex-mxc-other': 'x'})
-        self.assertEqual(api.devices['S'], '\\??\\C:\\elsewhere')
+            api.devices['Z'] = '\\??\\C:\\someone-elses'  # Z now points elsewhere: leave it
+            self.run_quiet('rollback', tmp, api)
+        self.assertEqual(api.run, {'OneDrive': 'onedrive.exe', 'codex-mxc-alias-Q': alias('Q', GIT) + ' /x'})
+        self.assertEqual(api.devices['S'], '\\??\\' + GIT)
         self.assertEqual(api.devices['Z'], '\\??\\C:\\someone-elses')
         self.assertNotIn('Y', api.devices)
 
-    def test_a_folder_no_longer_granted_loses_its_alias(self):
+    def test_rollback_needs_no_codex_home(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            (Path(tmp) / '.codex' / 'config.toml').unlink()
+            self.run_quiet('rollback', tmp, api, read_roots=[GIT])
+        self.assertEqual((api.run, set(api.devices)), ({}, {'C'}))
+
+    def test_a_failed_define_keeps_the_entry_rollback_needs(self):
+        api = FakeAliases()
+        api.fail.add('define')
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 1)
+            self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', GIT)})
+            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 0)
+        self.assertEqual(api.devices['Z'], '\\??\\' + GIT)
+
+    def test_a_failed_removal_keeps_the_entry_for_a_retry(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            api.fail.add('remove')
+            self.assertEqual(self.run_quiet('rollback', tmp, api, read_roots=[GIT])[0], 1)
+            self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', GIT)})
+            self.run_quiet('rollback', tmp, api, read_roots=[GIT])
+        self.assertEqual((api.run, set(api.devices)), ({}, {'C'}))
+
+    def test_a_folder_no_longer_granted_loses_its_alias_and_check_flags_it(self):
         api = FakeAliases()
         with tempfile.TemporaryDirectory() as tmp:
             self.run_quiet('stage', tmp, api)
+            code, out = self.run_quiet('check', tmp, api, read_roots=[GIT])
+            self.assertEqual(code, 1)  # the profile no longer matches either
+            self.assertIn('no longer granted', out)
             self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 0)
         self.assertEqual(api.run, {'codex-mxc-alias-Y': alias('Y', GIT)})
         self.assertNotIn('Z', api.devices)
-        self.assertEqual(api.devices['Y'], '\\??\\' + GIT)
 
     def test_denied_and_appdata_mount_folders_get_no_alias(self):
         api = FakeAliases()
         roots = [HOME + r'\.ssh\vault', HOME + r'\AppData\Local\dd', GIT]
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=roots)[0], 0)
-        self.assertEqual(list(api.run), ['codex-mxc-alias-Z'])
+        self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', GIT)})
+
+    def test_a_home_stage_refused_lends_no_grant(self):
+        api = FakeAliases()
+        refused = NAMED.replace('sandbox = "elevated"', 'sandbox = "mxc"').replace(
+            'default_permissions = ":workspace"', 'default_permissions = "workspace-mxc"') + (
+            '\n[permissions.workspace-mxc]\nextends = ":workspace"\n'
+            '[permissions.workspace-mxc.filesystem]\n\'C:\\Users\\someone\\elsewhere\' = "read"\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _ = self.run_quiet('stage', tmp, api, read_roots=[GIT], text=refused)
+        self.assertEqual(code, 1)
+        self.assertEqual((api.run, set(api.devices)), ({}, {'C'}))
+
+    def test_paths_with_spaces_are_quoted_and_long_commands_refused(self):
+        spaced = HOME + r'\my code'
+        self.assertEqual(codex_mxc.alias_command('Z', spaced), SUBST + 'Z: "' + spaced + '"')
+        self.assertEqual(codex_mxc.owned_folder('codex-mxc-alias-Z', SUBST + 'Z: "' + spaced + '"'), spaced)
+        self.assertIsNone(codex_mxc.owned_folder('codex-mxc-alias-Y', SUBST + 'Z: ' + GIT))
+        api = FakeAliases()
+        long_folder = HOME + '\\' + 'x' * 200
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = self.run_quiet('stage', tmp, api, read_roots=[long_folder])
+        self.assertEqual(code, 1)
+        self.assertIn('260 characters', out)
+        self.assertEqual(api.run, {})
 
     def test_an_unstaged_home_makes_no_alias(self):
         api = FakeAliases()
         with tempfile.TemporaryDirectory() as tmp:
             code, _ = self.run_quiet('check', tmp, api)
         self.assertEqual(code, 1)
-        self.assertEqual(api.run, {})
-        self.assertEqual(set(api.devices), {'C'})
+        self.assertEqual((api.run, set(api.devices)), ({}, {'C'}))
 
 
 if __name__ == '__main__':

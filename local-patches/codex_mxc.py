@@ -32,10 +32,15 @@ each read-granted mount folder a drive-letter alias (what `subst` makes), which
 puts it in GetLogicalDrives and so in MXC's implicit volume read whatever the
 turn's allow rules. It defines the alias in the current logon session and adds a
 per-user Run entry (`codex-mxc-alias-<letter>`, a headless `subst`) that defines
-it again at each logon; run `stage` from the interactive session T3 runs in.
-The alias reaches only folders the profile already grants read; the denies are
-on the profile's own volume and stay as they are. `check` fails when an alias's
-Run entry is missing; `rollback` removes the entries and aliases it made.
+it again at each logon. Aliases belong to one logon session, so run `stage` and
+`rollback` from the interactive session T3 runs in: from session 0 (SSH) they
+leave aliases and their entries alone and exit 1, and `check` there checks only
+the entries. The aliases come only from homes `check` passes and reach only
+folders the profile already grants read; the denies are on the profile's own
+volume and stay as they are. `check` fails when an alias's entry is missing, not
+live, taken by another device, or no longer granted; `rollback` removes only the
+entries (exact name and command) and live aliases it made, keeping an entry
+whose alias it could not remove.
 
 Network and filesystem stay as they were: the profile is offered only for a home
 whose effective selection it reproduces, the built-in workspace profile, either
@@ -91,7 +96,7 @@ DEFAULT_SKIP = ()
 ALIAS_PREFIX = 'codex-mxc-alias-'
 ALIAS_LETTERS = 'ZYXWVUTSRQPONMLKJIH'  # chosen from the top, away from removable drives
 ALIAS_COMMAND = r'C:\Windows\System32\conhost.exe --headless C:\Windows\System32\subst.exe {letter}: {folder}'
-ALIAS_DATA = re.compile(r'subst\.exe (?P<letter>[A-Z]): (?P<folder>.+)$')
+RUN_COMMAND_LIMIT = 260  # Run and RunOnce entries are limited to 260 characters
 DONE = {'stage': 'staged', 'rollback': 'rolled back'}
 HEADER = re.compile(r'^\s*\[\[?\s*(?P<key>[^\]]+?)\s*\]\]?\s*(#.*)?$')
 
@@ -505,24 +510,45 @@ class WindowsAliases:
     """Drive-letter aliases (DOS devices, as subst makes) and their per-user Run entries."""
     RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
     DDD_RAW_TARGET_PATH, DDD_REMOVE_DEFINITION, DDD_EXACT_MATCH_ON_REMOVE = 1, 2, 4
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER = 2, 122
 
     def __init__(self):
         import ctypes
         from ctypes import wintypes
         self.ctypes = ctypes
+        self.wintypes = wintypes
         self.kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         self.kernel.QueryDosDeviceW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
         self.kernel.DefineDosDeviceW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        self.kernel.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+
+    def interactive(self):
+        """Whether this process runs in a logon session with a desktop (not session 0, where sshd runs)."""
+        session = self.wintypes.DWORD(0)
+        if not self.kernel.ProcessIdToSessionId(self.kernel.GetCurrentProcessId(), self.ctypes.byref(session)):
+            raise OSError(self.ctypes.get_last_error(), 'ProcessIdToSessionId failed')
+        return session.value != 0
 
     def drive_mask(self):
-        return self.kernel.GetLogicalDrives()
+        mask = self.kernel.GetLogicalDrives()
+        if not mask:
+            raise OSError(self.ctypes.get_last_error(), 'GetLogicalDrives failed')
+        return mask
 
     def target(self, letter):
-        """The first target of `letter:` in this logon session, or None."""
-        buffer = self.ctypes.create_unicode_buffer(4096)
-        if not self.kernel.QueryDosDeviceW(f'{letter}:', buffer, len(buffer)):
-            return None
-        return buffer.value
+        """The current target of `letter:` in this logon session, or None when it is not defined."""
+        size = 1024
+        while size <= 1 << 20:
+            buffer = self.ctypes.create_unicode_buffer(size)
+            if self.kernel.QueryDosDeviceW(f'{letter}:', buffer, size):
+                return buffer.value
+            error = self.ctypes.get_last_error()
+            if error == self.ERROR_FILE_NOT_FOUND:
+                return None
+            if error != self.ERROR_INSUFFICIENT_BUFFER:
+                raise OSError(error, f'QueryDosDevice {letter}: failed')
+            size *= 4
+        raise OSError(self.ERROR_INSUFFICIENT_BUFFER, f'QueryDosDevice {letter}: target too long')
 
     def define(self, letter, folder):
         if not self.kernel.DefineDosDeviceW(0, f'{letter}:', folder):
@@ -561,14 +587,38 @@ class WindowsAliases:
             winreg.DeleteValue(key, name)
 
 
-def our_aliases(api):
-    """{folder.lower(): (letter, folder, value name)} from this script's Run entries."""
-    found = {}
+def alias_command(letter, folder):
+    """The Run entry data that defines `letter:` for `folder` at logon, with no console window."""
+    target = f'"{folder}"' if ' ' in folder else folder
+    return ALIAS_COMMAND.format(letter=letter, folder=target)
+
+
+def owned_folder(name, data):
+    """The folder a Run value aliases when this script wrote it (exact name and command), else None."""
+    if not (name.startswith(ALIAS_PREFIX) and len(name) == len(ALIAS_PREFIX) + 1
+            and name[-1] in ALIAS_LETTERS and isinstance(data, str)):
+        return None
+    head = alias_command(name[-1], '')
+    if not data.startswith(head):
+        return None
+    folder = data[len(head):]
+    if folder.startswith('"') and folder.endswith('"'):
+        folder = folder[1:-1]
+    return folder if folder and alias_command(name[-1], folder) == data else None
+
+
+def scan_aliases(api):
+    """({letter: folder} this script owns, letters any other codex-mxc-alias-* value names)."""
+    ours, reserved = {}, set()
     for name, data in api.run_values().items():
-        match = ALIAS_DATA.search(data) if name.startswith(ALIAS_PREFIX) and isinstance(data, str) else None
-        if match:
-            found[match['folder'].lower()] = (match['letter'], match['folder'], name)
-    return found
+        if not name.lower().startswith(ALIAS_PREFIX):
+            continue
+        folder = owned_folder(name, data)
+        if folder is None:
+            reserved.add(name[len(ALIAS_PREFIX):].upper())
+        else:
+            ours[name[-1]] = folder
+    return ours, reserved
 
 
 def live(api, letter, folder):
@@ -576,79 +626,103 @@ def live(api, letter, folder):
     return target is not None and target.lower() == ('\\??\\' + folder).lower()
 
 
-def drop_alias(api, letter, folder, name):
-    api.delete_run(name)
+def drop_alias(api, letter, folder):
+    """Remove a live alias this script owns, then its Run entry; the entry stays if removal fails."""
     if live(api, letter, folder):
         api.remove(letter, folder)
+    api.delete_run(ALIAS_PREFIX + letter)
 
 
 def sync_aliases(mode, folders, api):
     """Make, check or remove the aliases for `folders`; return (output lines, ok)."""
-    ours = our_aliases(api)
+    ours, reserved = scan_aliases(api)
+    interactive = api.interactive()
     lines, ok = [], True
     if mode == 'rollback':
-        for letter, folder, name in ours.values():
-            drop_alias(api, letter, folder, name)
-            lines.append(f'alias {letter}: -> {folder} removed')
+        if not interactive and ours:
+            return ([f'aliases: {len(ours)} logon entries left in place; run rollback from the '
+                     'interactive session (this is session 0, which cannot see its aliases)'], False)
+        for letter, folder in sorted(ours.items()):
+            try:
+                drop_alias(api, letter, folder)
+                lines.append(f'alias {letter}: -> {folder} removed')
+            except OSError as error:
+                lines.append(f'alias {letter}: -> {folder} not removed ({error}); its logon entry is kept')
+                ok = False
         return lines, ok
     wanted = {folder.lower(): folder for folder in folders}
+    by_folder = {folder.lower(): letter for letter, folder in ours.items()}
     if mode == 'check':
         for key, folder in sorted(wanted.items()):
-            if key not in ours:
+            letter = by_folder.get(key)
+            if letter is None:
                 lines.append(f'alias missing for {folder}: sandboxed T3 turns cannot read it; '
                              'run codex_mxc.py stage from the interactive session')
                 ok = False
-                continue
-            letter = ours[key][0]
-            state = 'live' if live(api, letter, folder) else 'not live in this session'
-            lines.append(f'alias {letter}: -> {folder} (logon entry, {state})')
+            elif not interactive:
+                lines.append(f'alias {letter}: -> {folder} (logon entry; live state not visible from session 0)')
+            elif live(api, letter, folder):
+                lines.append(f'alias {letter}: -> {folder} (logon entry, live)')
+            else:
+                target = api.target(letter)
+                lines.append(f'alias {letter}: -> {folder} ' + (
+                    f'collides with {target}' if target else 'is not live') + '; run codex_mxc.py stage')
+                ok = False
+        for letter, folder in sorted(ours.items()):
+            if folder.lower() not in wanted:
+                lines.append(f'alias {letter}: -> {folder} is no longer granted; run codex_mxc.py stage')
+                ok = False
         return lines, ok
-    for key, (letter, folder, name) in sorted(ours.items()):
-        if key not in wanted:
-            drop_alias(api, letter, folder, name)
-            lines.append(f'alias {letter}: -> {folder} removed (no longer granted)')
-    taken = {letter for key, (letter, _, _) in ours.items() if key in wanted}
+    if not interactive:
+        return (['aliases: not changed; run stage from the interactive session T3 runs in '
+                 '(this is session 0, whose aliases T3 cannot see)'], False)
     mask = api.drive_mask()
-    for key, folder in sorted(wanted.items()):
-        letter = ours[key][0] if key in ours else next(
-            (c for c in ALIAS_LETTERS if live(api, c, folder)), None)
-        if letter is None:
-            letter = next((c for c in ALIAS_LETTERS
-                           if not mask & (1 << (ord(c) - ord('A'))) and c not in taken), None)
-        if letter is None:
-            lines.append(f'alias missing for {folder}: no free drive letter')
-            ok = False
+    for letter, folder in sorted(ours.items()):
+        if folder.lower() in wanted:
             continue
-        taken.add(letter)
-        if not live(api, letter, folder):
-            if api.target(letter) is not None:
-                lines.append(f'alias {letter}: for {folder} is taken by {api.target(letter)}')
+        try:
+            drop_alias(api, letter, folder)
+            lines.append(f'alias {letter}: -> {folder} removed (no longer granted)')
+        except OSError as error:
+            lines.append(f'alias {letter}: -> {folder} not removed ({error}); its logon entry is kept')
+            ok = False
+    used = set(reserved) | {letter for letter, folder in ours.items() if folder.lower() in wanted}
+    for key, folder in sorted(wanted.items()):
+        try:
+            letter = by_folder.get(key)
+            if letter is not None and api.target(letter) is not None and not live(api, letter, folder):
+                lines.append(f'alias {letter}: for {folder} is taken by {api.target(letter)}; moving it')
+                api.delete_run(ALIAS_PREFIX + letter)  # ours, and nothing of ours is live there
+                letter = None
+            if letter is None:
+                letter = next((c for c in ALIAS_LETTERS if c not in used
+                               and not mask & (1 << (ord(c) - ord('A'))) and api.target(c) is None), None)
+            if letter is None:
+                lines.append(f'alias missing for {folder}: no free drive letter')
                 ok = False
                 continue
-            api.define(letter, folder)
-        name = ALIAS_PREFIX + letter
-        data = ALIAS_COMMAND.format(letter=letter, folder=folder)
-        if api.run_values().get(name) != data:
-            api.set_run(name, data)
-        lines.append(f'alias {letter}: -> {folder} (logon entry, live)')
+            used.add(letter)
+            data = alias_command(letter, folder)
+            if len(data) >= RUN_COMMAND_LIMIT:
+                lines.append(f'alias missing for {folder}: its logon command passes '
+                             f'{RUN_COMMAND_LIMIT} characters')
+                ok = False
+                continue
+            if api.run_values().get(ALIAS_PREFIX + letter) != data:
+                api.set_run(ALIAS_PREFIX + letter, data)  # the record first, so rollback finds a partial define
+            if not live(api, letter, folder):
+                api.define(letter, folder)
+            lines.append(f'alias {letter}: -> {folder} (logon entry, live)')
+        except OSError as error:
+            lines.append(f'alias for {folder}: {error}')
+            ok = False
     return lines, ok
 
 
-def staged_read_grants(homes):
-    """The read grants in the profiles of the staged homes, in first-seen order."""
-    grants = {}
-    for path in homes:
-        try:
-            parsed = tomllib.loads(read_exact(path / 'config.toml'))
-        except (OSError, tomllib.TOMLDecodeError):
-            continue
-        filesystem = parsed.get('permissions', {}).get(PROFILE, {}).get('filesystem', {})
-        if settings(parsed) != STAGED or not isinstance(filesystem, dict):
-            continue
-        for folder, access in filesystem.items():
-            if access == 'read':
-                grants.setdefault(folder.lower(), folder)
-    return list(grants.values())
+def profile_reads(text):
+    """The read grants of the workspace-mxc profile in a config's text."""
+    filesystem = tomllib.loads(text).get('permissions', {}).get(PROFILE, {}).get('filesystem', {})
+    return [folder for folder, access in filesystem.items() if access == 'read']
 
 
 def codex_homes(home):
@@ -685,27 +759,29 @@ def run(mode, home, skip=DEFAULT_SKIP, denies=(), profile_root=None, read_roots=
     """`aliases` is the drive-letter seam: WindowsAliases on Windows, a fake in tests, else skipped."""
     if aliases is None and os.name == 'nt':
         aliases = WindowsAliases()
-    failed = run_homes(mode, home, skip, denies, profile_root, read_roots)
-    if aliases is None or failed is None:
+    failed, grants = run_homes(mode, home, skip, denies, profile_root, read_roots)
+    if aliases is None or (failed is None and mode != 'rollback'):
         return 1 if failed is None else failed
-    homes = [path for path in codex_homes(home)
-             if not any(fnmatch.fnmatch(path.name, pattern) for pattern in skip)]
     try:
-        lines, ok = sync_aliases(mode, staged_read_grants(homes), aliases)
+        lines, ok = sync_aliases(mode, grants, aliases)
     except Exception as error:  # noqa: BLE001 - report it; the homes are already handled
         lines, ok = [f'drive-letter aliases: {error}'], False
     for line in lines:
         print(line)
-    return 1 if failed or not ok else 0
+    return 1 if failed is None or failed or not ok else 0
 
 
 def run_homes(mode, home, skip, denies, profile_root, read_roots):
-    """Stage, check or roll back each home; the exit code, or None when there is nothing to do."""
+    """Stage, check or roll back each home.
+
+    Returns (exit code or None when there is nothing to do, read grants). The grants come only
+    from homes that are staged and current after this run, the ones `check` passes.
+    """
     homes = [path for path in codex_homes(home)
              if not any(fnmatch.fnmatch(path.name, pattern) for pattern in skip)]
     if not homes:
         print(f'no Codex homes under {home}')
-        return None
+        return None, []
     if profile_root is None:
         profile_root = os.environ.get('USERPROFILE') or str(Path.home())
     try:
@@ -715,8 +791,8 @@ def run_homes(mode, home, skip, denies, profile_root, read_roots):
                    for child in ssh_dependency_children(profile_root)]
     except Exception as error:  # noqa: BLE001 - report and stop rather than stage partial denies
         print(f'cannot list mount points or ssh config dependencies: {error}')
-        return None
-    failed = 0
+        return None, []
+    failed, grants = 0, {}
     for path in homes:
         config = path / 'config.toml'
         label = path.name
@@ -729,20 +805,24 @@ def run_homes(mode, home, skip, denies, profile_root, read_roots):
                 print(f'{label}: {"on MXC" if staged else "not staged"} '
                       f'(default_permissions={current["default_permissions"]}, sandbox={current["sandbox"]})')
                 failed += not staged
+                if staged:
+                    grants.update((folder.lower(), folder) for folder in profile_reads(text))
                 continue
             new = render(text, mode, profile_root, denies, read_roots, derived)
             if new == text:
                 print(f'{label}: already {DONE[mode]}')
-                continue
-            backup = config.with_name('config.toml.pre-mxc')
-            if mode == 'stage' and not any(line.startswith(START) for line in text.splitlines()):
-                write_atomic(backup, text)  # refreshed while unstaged, so it is the latest original
-            write_atomic(config, new, before)
-            print(f'{label}: {DONE[mode]}')
+            else:
+                backup = config.with_name('config.toml.pre-mxc')
+                if mode == 'stage' and not any(line.startswith(START) for line in text.splitlines()):
+                    write_atomic(backup, text)  # refreshed while unstaged, so it is the latest original
+                write_atomic(config, new, before)
+                print(f'{label}: {DONE[mode]}')
+            if mode == 'stage':
+                grants.update((folder.lower(), folder) for folder in profile_reads(new))
         except Exception as error:  # noqa: BLE001 - one home's failure must not stop the others
             print(f'{label}: {error}')
             failed += 1
-    return 1 if failed else 0
+    return (1 if failed else 0), list(grants.values())
 
 
 def main(argv=None):
