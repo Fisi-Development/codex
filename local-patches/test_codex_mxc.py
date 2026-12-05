@@ -554,6 +554,25 @@ class AliasTests(unittest.TestCase):
         self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', GIT)})
         self.assertEqual(api.stacks['Z'], ['\\Device\\HarddiskVolume7', '\\??\\' + GIT])
 
+    def test_a_move_whose_old_cleanup_fails_is_flagged_and_retried(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            api.push('Z', '\\Device\\HarddiskVolume7')  # ours is stacked under it
+            api.fail.add('remove')
+            code, out = self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            self.assertEqual(code, 1)
+            self.assertIn('next stage retries it', out)
+            self.assertEqual(set(api.run), {'codex-mxc-alias-Z', 'codex-mxc-alias-Y'})
+            code, out = self.run_quiet('check', tmp, api, read_roots=[GIT])
+            self.assertEqual(code, 1)
+            self.assertIn('alias Z: -> ' + GIT + ' is a leftover second entry', out)
+            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 0)
+            self.assertEqual(self.run_quiet('check', tmp, api, read_roots=[GIT])[0], 0)
+        self.assertEqual(api.run, {'codex-mxc-alias-Y': alias('Y', GIT)})
+        self.assertEqual(api.stacks['Z'], ['\\Device\\HarddiskVolume7'])
+        self.assertEqual(api.devices['Y'], '\\??\\' + GIT)
+
     def test_rollback_from_another_logon_says_where_the_alias_still_lives(self):
         api = FakeAliases()
         with tempfile.TemporaryDirectory() as tmp:

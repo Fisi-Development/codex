@@ -718,7 +718,15 @@ def sync_aliases(mode, folders, api):
                 ok = False
         return lines, ok
     wanted = {folder.lower(): folder for folder in folders}
-    by_folder = {folder.lower(): letter for letter, folder in ours.items()}
+    # One letter serves each folder; a failed move can leave a second owned entry for it.
+    by_folder = {}
+    for letter, folder in sorted(ours.items()):
+        key = folder.lower()
+        if key in wanted and (key not in by_folder or (
+                interactive and active(api, letter, folder) and not active(api, by_folder[key], folder))):
+            by_folder[key] = letter
+    extras = sorted((letter, folder) for letter, folder in ours.items()
+                    if folder.lower() in wanted and by_folder[folder.lower()] != letter)
     if mode == 'check':
         for key, folder in sorted(wanted.items()):
             letter = by_folder.get(key)
@@ -739,6 +747,9 @@ def sync_aliases(mode, folders, api):
             if folder.lower() not in wanted:
                 lines.append(f'alias {letter}: -> {folder} is no longer granted; run codex_mxc.py stage')
                 ok = False
+        for letter, folder in extras:
+            lines.append(f'alias {letter}: -> {folder} is a leftover second entry; run codex_mxc.py stage')
+            ok = False
         return lines, ok
     if not interactive:
         return (['aliases: not changed; run stage from the interactive session T3 runs in '
@@ -753,6 +764,7 @@ def sync_aliases(mode, folders, api):
             lines.append(f'alias {letter}: -> {folder} not removed ({error}); its logon entry is kept')
             ok = False
     used = set(reserved) | {letter for letter, folder in ours.items() if folder.lower() in wanted}
+    placed = set()
     for key, folder in sorted(wanted.items()):
         try:
             old = by_folder.get(key)
@@ -769,17 +781,31 @@ def sync_aliases(mode, folders, api):
                                      f'moving it to {letter}:')
                     error = place_alias(api, folder, letter)
                     if error is None and old is not None:
-                        drop_alias(api, old, folder)  # only once the new alias works
+                        try:
+                            drop_alias(api, old, folder)  # only once the new alias works
+                        except OSError as drop_error:
+                            lines.append(f'alias {old}: -> {folder} not removed ({drop_error}); '
+                                         'its logon entry is kept and the next stage retries it')
+                            ok = False
                         old = letter
                     elif error is None:
                         old = letter
             if error is None:
+                placed.add(key)
                 lines.append(f'alias {old}: -> {folder} (logon entry, live)')
             else:
                 lines.append(error)
                 ok = False
         except OSError as error:
             lines.append(f'alias for {folder}: {error}')
+            ok = False
+    for letter, folder in extras:  # retried on every stage until it succeeds
+        if folder.lower() not in placed:
+            continue
+        try:
+            lines.append(dropped_line(letter, folder, drop_alias(api, letter, folder), ' (leftover entry)'))
+        except OSError as error:
+            lines.append(f'alias {letter}: -> {folder} not removed ({error}); its logon entry is kept')
             ok = False
     return lines, ok
 
