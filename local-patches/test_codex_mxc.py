@@ -334,5 +334,142 @@ class RunTests(unittest.TestCase):
             self.assertEqual((Path(tmp) / '.codex' / 'config.toml').read_text(), NAMED)
 
 
+class FakeAliases:
+    """GetLogicalDrives, the session's DOS devices and the HKCU Run key, in memory."""
+
+    def __init__(self, letters='C', devices=None, run=None):
+        self.devices = {letter: f'\\Device\\HarddiskVolume{i}' for i, letter in enumerate(letters)}
+        self.devices.update(devices or {})
+        self.run = dict(run or {})
+
+    def drive_mask(self):
+        return sum(1 << (ord(letter) - ord('A')) for letter in self.devices)
+
+    def target(self, letter):
+        return self.devices.get(letter)
+
+    def define(self, letter, folder):
+        assert letter not in self.devices
+        self.devices[letter] = '\\??\\' + folder
+
+    def remove(self, letter, folder):
+        assert self.devices.get(letter) == '\\??\\' + folder
+        del self.devices[letter]
+
+    def run_values(self):
+        return dict(self.run)
+
+    def set_run(self, name, data):
+        self.run[name] = data
+
+    def delete_run(self, name):
+        del self.run[name]
+
+
+GIT = HOME + r'\git'
+WORKTREES = HOME + r'\.t3\worktrees'
+GIT_ALIAS = r'C:\Windows\System32\conhost.exe --headless C:\Windows\System32\subst.exe Z: ' + GIT
+
+
+def alias(letter, folder):
+    return r'C:\Windows\System32\conhost.exe --headless C:\Windows\System32\subst.exe ' + f'{letter}: {folder}'
+
+
+class AliasTests(unittest.TestCase):
+    def run_quiet(self, mode, tmp, api, read_roots=(GIT, WORKTREES), text=NAMED):
+        if not (Path(tmp) / '.codex').exists():
+            (Path(tmp) / '.codex').mkdir()
+            with open(Path(tmp) / '.codex' / 'config.toml', 'w', newline='') as handle:
+                handle.write(text)
+        with redirect_stdout(io.StringIO()) as out:
+            code = codex_mxc.run(mode, tmp, (), profile_root=HOME, read_roots=list(read_roots), aliases=api)
+        return code, out.getvalue()
+
+    def test_stage_aliases_each_read_grant_live_and_at_logon(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = self.run_quiet('stage', tmp, api)
+        self.assertEqual(code, 0, out)
+        # Folders take letters from Z down in path order: .t3\\worktrees sorts before git.
+        self.assertEqual(api.run, {'codex-mxc-alias-Z': alias('Z', WORKTREES),
+                                   'codex-mxc-alias-Y': alias('Y', GIT)})
+        self.assertEqual(api.devices['Z'], '\\??\\' + WORKTREES)
+        self.assertEqual(api.devices['Y'], '\\??\\' + GIT)
+        self.assertIn('alias Y: -> ' + GIT + ' (logon entry, live)', out)
+
+    def test_a_letter_in_use_is_skipped(self):
+        api = FakeAliases(letters='CZ')
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 0)
+        self.assertEqual(api.devices['Y'], '\\??\\' + GIT)
+        self.assertEqual(api.devices['Z'], '\\Device\\HarddiskVolume1')
+
+    def test_restage_keeps_the_letter_and_redefines_it_after_logoff(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            del api.devices['Z']  # a new logon session before the Run entry ran
+            api.devices['Y'] = '\\Device\\HarddiskVolume9'
+            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 0)
+        self.assertEqual(api.devices['Z'], '\\??\\' + GIT)
+        self.assertEqual(api.run, {'codex-mxc-alias-Z': GIT_ALIAS})
+
+    def test_check_fails_and_says_what_to_run_when_an_alias_is_missing(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            self.assertEqual(self.run_quiet('check', tmp, api, read_roots=[GIT])[0], 0)
+            api.run.clear()
+            code, out = self.run_quiet('check', tmp, api, read_roots=[GIT])
+        self.assertEqual(code, 1)
+        self.assertIn('alias missing for ' + GIT, out)
+        self.assertIn('codex_mxc.py stage', out)
+
+    def test_check_reports_an_alias_not_live_in_this_session_without_failing(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api, read_roots=[GIT])
+            del api.devices['Z']  # check run over SSH sees another logon session
+            code, out = self.run_quiet('check', tmp, api, read_roots=[GIT])
+        self.assertEqual(code, 0, out)
+        self.assertIn('not live in this session', out)
+
+    def test_rollback_removes_only_its_own_entries_and_aliases(self):
+        api = FakeAliases(devices={'S': '\\??\\C:\\elsewhere'},
+                          run={'OneDrive': 'onedrive.exe', 'codex-mxc-other': 'x'})
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api)
+            api.devices['Z'] = '\\??\\C:\\someone-elses'  # Z now points somewhere else: leave it
+            self.assertEqual(self.run_quiet('rollback', tmp, api)[0], 0)
+        self.assertEqual(api.run, {'OneDrive': 'onedrive.exe', 'codex-mxc-other': 'x'})
+        self.assertEqual(api.devices['S'], '\\??\\C:\\elsewhere')
+        self.assertEqual(api.devices['Z'], '\\??\\C:\\someone-elses')
+        self.assertNotIn('Y', api.devices)
+
+    def test_a_folder_no_longer_granted_loses_its_alias(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_quiet('stage', tmp, api)
+            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=[GIT])[0], 0)
+        self.assertEqual(api.run, {'codex-mxc-alias-Y': alias('Y', GIT)})
+        self.assertNotIn('Z', api.devices)
+        self.assertEqual(api.devices['Y'], '\\??\\' + GIT)
+
+    def test_denied_and_appdata_mount_folders_get_no_alias(self):
+        api = FakeAliases()
+        roots = [HOME + r'\.ssh\vault', HOME + r'\AppData\Local\dd', GIT]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_quiet('stage', tmp, api, read_roots=roots)[0], 0)
+        self.assertEqual(list(api.run), ['codex-mxc-alias-Z'])
+
+    def test_an_unstaged_home_makes_no_alias(self):
+        api = FakeAliases()
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _ = self.run_quiet('check', tmp, api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.run, {})
+        self.assertEqual(set(api.devices), {'C'})
+
+
 if __name__ == '__main__':
     unittest.main()
