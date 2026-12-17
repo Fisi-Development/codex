@@ -21,6 +21,9 @@
 .PARAMETER Version
   Codex version to patch. Defaults to the installed npm package version.
 
+.PARAMETER Repo
+  Path to the Codex checkout. Defaults to ~/git/codex.
+
 .PARAMETER SkipBuild
   Install already-built target\release binaries without rebuilding.
 
@@ -35,12 +38,12 @@
 param(
     [string]$Version,
     [switch]$SkipBuild,
-    [switch]$Restore
+    [switch]$Restore,
+    [string]$Repo = (Join-Path $HOME 'git\codex')
 )
 
 $ErrorActionPreference = 'Stop'
 
-$Repo        = Join-Path $HOME 'git\codex'
 $PatchBranch = 'fix/windows-sandbox-skip-broad-appdata-write-roots'
 $NpmPkg      = Join-Path $env:APPDATA 'npm\node_modules\@openai\codex'
 $Vendor      = Join-Path $NpmPkg 'node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc'
@@ -82,6 +85,17 @@ function Set-Parked([string]$dest) {
     # A running process may hold the file, so rename it instead of overwriting.
     Move-Item $dest "$dest.old-$(Get-Date -Format yyyyMMddHHmmss)"
 }
+
+function Assert-GitLongPaths {
+    $PSNativeCommandUseErrorActionPreference = $false
+    $longPaths = & git -C $Repo config --get --bool core.longpaths
+    if ($LASTEXITCODE -notin 0, 1) { throw "Cannot read Git core.longpaths in $Repo (exit $LASTEXITCODE)." }
+    if ($longPaths -ne 'true') {
+        throw "Windows dependency checkouts require core.longpaths=true. Run 'git config --global core.longpaths true' and check for overrides in $Repo."
+    }
+}
+
+if (-not ($Restore -or $SkipBuild)) { Assert-GitLongPaths }
 
 foreach ($b in $Binaries) {
     if (-not (Test-Path $b.Dest)) { throw "Shipped binary not found: $($b.Dest)" }
